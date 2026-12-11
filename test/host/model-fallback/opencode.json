@@ -1,0 +1,1 @@
+{"plugins":[{"package":"./","options":{"baseURL":"{env:M0_BASE_URL}","dataDirectory":"{env:HOME}/ultracode-control","roles":{"reader":{"model":"control-fixture/fixture"},"writer":{"model":"control-fixture/fixture"},"reviewer":{"model":"control-fixture/fixture"},"verifier":{"model":"control-fixture/fixture"}}}}]}

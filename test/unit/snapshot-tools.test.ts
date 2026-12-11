@@ -1,0 +1,3 @@
+import {test,expect} from 'bun:test';
+import {snapshotTools} from '../../src/control/snapshot';
+test('native titles and Code Mode metadata only, never inputs or outputs',()=>{expect(snapshotTools([{name:'execute',state:{status:'running',title:'Code Mode',input:{code:'secret'}}}])).toEqual([{tool:'execute',state:'running',title:'Code Mode'}]);expect(snapshotTools([{name:'execute',state:{status:'completed',metadata:{toolCalls:[{tool:'read',title:'Inspect file',status:'completed',input:{path:'secret'},output:'private'}]}}}])).toEqual([{tool:'read',state:'completed',title:'Inspect file'}]);expect(snapshotTools([{name:'read',state:{status:'completed',title:'x'.repeat(300)}}])[0].title).toHaveLength(240);});

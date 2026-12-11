@@ -1,0 +1,8 @@
+{
+  "name": "ultracode-inspection-capacity-fixture",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  }
+}

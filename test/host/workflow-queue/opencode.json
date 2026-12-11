@@ -1,0 +1,1 @@
+{"plugins":[{"package":"./","options":{"baseURL":"{env:M0_BASE_URL}","dataDirectory":"{env:HOME}/ultracode-control","maxConcurrentWorkflows":1}}]}

@@ -1,0 +1,27 @@
+{
+  "generatorSession": null,
+  "origin": "Actual model-agent generated output, relayed verbatim by parent/user; not copied from examples and not deterministic-provider generated",
+  "generationTimestamp": null,
+  "modelIdentity": null,
+  "ingestionTimestamp": "2026-10-21T17:10:55Z",
+  "ingestionClockNote": "Observed filesystem host UTC clock; conversation system date says 2026-10-22. Generation time unavailable. Do not interpret ingestion clock as generation timestamp.",
+  "encoding": "UTF-8; body lines preserved as relayed code blocks with LF and final LF",
+  "sources": {
+    "audit": {
+      "bytes": 2148,
+      "sha256": "50f150cd64d2b968363c83b0980cca24b723436acfcc17e98ed0f07c03ab5abf"
+    },
+    "migration": {
+      "bytes": 1113,
+      "sha256": "d452c5be102dac46e811a94a6c06b05fa227b7b4f785c191f618413cc51345ec"
+    },
+    "repair": {
+      "bytes": 2287,
+      "sha256": "90c9222723609ac567d537b366d5b78a6d360d0d1e05622fdf8f8eec5f1821e3"
+    },
+    "research": {
+      "bytes": 1870,
+      "sha256": "e4b1e21c3bc5d96d5a0cbe55dd83e410f1f4d95cf2c707d0b20c10a474e400cc"
+    }
+  }
+}

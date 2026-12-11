@@ -1,0 +1,6 @@
+import {expect,test} from 'bun:test';
+import {workers,exclusive} from '../../scripts/test-suite';
+import {relatedTests} from '../../scripts/check';
+test('test worker budget is bounded and rejects invalid configuration',()=>{expect(workers('1')).toBe(1);expect(workers('4')).toBe(4);for(const value of ['0','-1','1.5','NaN','65',''])expect(()=>workers(value)).toThrow('ULTRACODE_TEST_WORKERS');});
+test('artifact mutation scenarios remain exclusive',()=>{expect(exclusive.has('test/integration/native-artifacts.test.ts')).toBe(true);expect(exclusive.has('test/host/recovery.test.ts')).toBe(true);expect(exclusive.has('test/host/execution.test.ts')).toBe(true);});
+test('fast gate follows transitive source imports and falls back to unit coverage',async()=>{const related=await relatedTests(['src/contracts/json.ts']);expect(related).toContain('test/unit/storage.test.ts');expect(related.some(file=>file.startsWith('test/integration/'))).toBe(true);const fallback=await relatedTests(['README.md']);expect(fallback.length).toBeGreaterThan(30);expect(fallback.every(file=>file.startsWith('test/unit/'))).toBe(true);const direct=await relatedTests(['test/integration/runtime.test.ts']);expect(direct).toContain('test/integration/runtime.test.ts');});

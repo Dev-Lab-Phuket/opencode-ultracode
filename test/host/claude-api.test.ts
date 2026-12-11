@@ -1,0 +1,15 @@
+import {test,expect} from 'bun:test';import {resolve,join} from 'node:path';import {PrivateHost} from '../../src/host/private-host';import {mockProvider} from './mock-provider';import {saveWorkflow} from '../../src/library/workflows';
+const unwrap=(v:any)=>v?.data??v;
+test('Claude API fixtures execute on pinned host with role/model mapping and replay',async()=>{
+ const provider=mockProvider(),host=await PrivateHost.start({plugin:resolve(import.meta.dir,'control/index.ts'),baseURL:provider.url});
+ try{
+ const origin=unwrap(await host.request('POST','/api/session',{agent:'build',model:{providerID:'control-fixture',id:'fixture'},location:{directory:host.directory},permissions:[{action:'*',resource:'*',effect:'allow'}]}));
+ async function invoke(request:any,tool='ultracode_run'){const response:any=await host.request('POST','/api/rpc/ultracode.control.fixture/invoke',{input:{origin:origin.id,tool,request}});expect(response.output.error,JSON.stringify(response)).toBeUndefined();return response.output.text;}
+ async function launch(source:string,extra:any={}){await invoke({source,title:'Compatibility',...extra});let run:any;for(let i=0;i<300;i++){const snapshot:any=await host.request('POST','/api/rpc/ultracode.view.v1/snapshot',{input:{sessionID:origin.id}});run=snapshot.output.runs[0];if(['succeeded','failed','needs_attention'].includes(run?.state))break;await Bun.sleep(30);}expect(run?.state,JSON.stringify(run)).toBe('succeeded');return run;}
+ const source=await Bun.file(resolve(import.meta.dir,'../fixtures/claude/fanout.js')).text();const fan=await launch(source,{args:['one','two']});expect(fan.result).toEqual([true]);expect(fan.phases.map((p:any)=>p.name)).toEqual(['Read','Report']);expect(fan.phases[1].state).toBe('pending');expect(fan.logs).toEqual(['Reading fixture']);expect(fan.agents[0].effortNote).toContain('effort unavailable');expect(fan.agents[0].effortNote).toContain('ignored');
+ const pipe=await launch('return await pipeline([1,2],async v=>{await agent("fixture",{agentType:"reader"});if(v===2)throw Error("drop");return v;},v=>v+1);');expect(pipe.result).toEqual([2,null]);
+ await saveWorkflow(join(host.directory,'.opencode','workflows'),'child','return await agent(args.prompt,{agentType:"reader"});','nested fixture');const nested=await launch('return await workflow("child",{prompt:"fixture"});');expect(typeof nested.result).toBe('string');
+ const loop=await launch('let rounds=0;while(rounds<2&&budget.remaining()>0){await agent("fixture",{agentType:"reader"});rounds++;}return rounds;',{budget:10000});expect(loop.result).toBe(2);
+ const first=await launch('await agent("prefix",{agentType:"reader"});return await agent("old",{agentType:"reader"});');const second=await launch('await agent("prefix",{agentType:"reader"});return await agent("edited",{agentType:"reader"});',{resumeFromRunId:first.id});const inspection=await invoke({action:'inspect',id:second.id},'ultracode_control');expect(inspection).toContain('CallReplayed');
+ }finally{await host.close();provider.close();}
+},60000);

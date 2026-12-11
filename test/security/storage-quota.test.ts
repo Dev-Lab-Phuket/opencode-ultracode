@@ -1,0 +1,6 @@
+import {expect,test} from 'bun:test';import {mkdtemp,rm,readdir,stat} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';import {Store} from '../../src/storage/store';
+test('combined artifact/database/journal envelope refuses growth before publication',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'uc-quota-'));const limit=2*1024*1024,s=await Store.open(root,join(root,'data'),{project:limit});s.acquire();
+ try{s.transaction(()=>s.db.query('INSERT INTO runs(id,identity,snapshot,state) VALUES(?,?,?,?)').run('r','h','{}','running'));let refused=false;for(let i=0;i<20;i++){try{const ref=await s.artifact('r',{i,text:'x'.repeat(60000)});s.transaction(()=>s.reference('r',ref));}catch(e){expect(String(e)).toMatch(/QUOTA|full/i);refused=true;break;}}expect(refused).toBe(true);let bytes=0;for(const name of await readdir(s.root)){const path=join(s.root,name),info=await stat(path);if(info.isFile())bytes+=info.size;else for(const file of await readdir(path))bytes+=(await stat(join(path,file))).size;}expect(bytes).toBeLessThan(limit);expect((s.db.query('PRAGMA temp_store').get() as {temp_store:number}).temp_store).toBe(2);}
+ finally{s.close();await rm(root,{recursive:true,force:true});}
+});

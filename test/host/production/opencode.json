@@ -1,0 +1,1 @@
+{"plugins":[{"package":"./","options":{"baseURL":"{env:M0_BASE_URL}"}}],"agents":{"explore":{"permissions":[{"action":"*","resource":"*","effect":"allow"},{"action":"read","resource":"*.secret","effect":"deny"}]}}}

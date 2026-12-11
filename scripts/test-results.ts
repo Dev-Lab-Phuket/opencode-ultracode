@@ -1,0 +1,5 @@
+import {join} from 'node:path';
+const root=process.argv[2];if(!root)throw Error('Usage: bun scripts/test-results.ts <timing-directory>');
+for(const name of ['stages.json','check.log']){const file=Bun.file(join(root,name));if(await file.exists()){const text=await file.text();console.log(name,name.endsWith('.log')?text.split('\n').filter(line=>/^\[timing\]|^\s*\d+ (pass|fail)|^Ran |^error:|^\(fail\)|error TS|^Expected:|^Received:/.test(line)).map(line=>line.length>300?line.slice(0,100)+' … '+line.slice(-100):line).join('\n'):text);}}
+for(const stage of ['integration','host']){const file=Bun.file(join(root,'test-'+stage+'.json'));if(await file.exists()){const data=await file.json();console.log(stage,Object.entries(data.files).sort((a,b)=>Number(b[1])-Number(a[1])).slice(0,20));}}
+if(await Bun.file(join(root,'check.log')).exists()){const log=await Bun.file(join(root,'check.log')).text();for(const match of log.matchAll(/error: expect/g))console.log(log.slice(Math.max(0,match.index-300),match.index+1200));}

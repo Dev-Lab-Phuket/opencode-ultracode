@@ -1,0 +1,10 @@
+import {test,expect} from 'bun:test';
+import type {Context} from '@opencode/plugin/promise/plugin';
+import {resolveOriginAgent,originDirectory} from '../../src/host/origin';
+const session=(agent?:string)=>({id:'origin',agent}) as never;
+const context=(messages:any[]=[],primary=true)=>({location:{directory:'/host'},session:{context:async()=>messages},agent:{get:async({agentID}:any)=>({data:{id:agentID,permissions:[]}}),list:async()=>({data:primary?[{id:'hidden',mode:'subagent',hidden:true},{id:'primary',mode:'primary',hidden:false}]:[]})}} as unknown as Context);
+test('origin agent metadata takes precedence',async()=>expect((await resolveOriginAgent(context([{type:'assistant',agent:'message'}]),session('recorded')))?.id).toBe('recorded'));
+test('latest assistant agent precedes host primary',async()=>expect((await resolveOriginAgent(context([{type:'assistant',agent:'old'},{type:'user'},{type:'assistant',agent:'latest'}]),session()))?.id).toBe('latest'));
+test('missing agent uses host primary, never hidden subagent',async()=>expect((await resolveOriginAgent(context(),session()))?.id).toBe('primary'));
+test('absent agent is optional except for explicit permission inheritance',async()=>{expect(await resolveOriginAgent(context([],false),session())).toBeUndefined();await expect(resolveOriginAgent(context([],false),session(),true)).rejects.toThrow('inheritOriginPermissions');});
+test('directory falls back to host location and fails clearly if neither exists',()=>{expect(originDirectory(context(),session())).toBe('/host');expect(()=>originDirectory({} as Context,session())).toThrow('ORIGIN_WORKSPACE_REQUIRED');});
