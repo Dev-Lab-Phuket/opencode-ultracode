@@ -57,6 +57,7 @@ You need [OpenCode](https://opencode.ai/docs/) `>=2.3.0 <3.0.0`, [Bun](https://b
 
 ## Go further
 
+- **[Set up a lead agent.](docs/lead-agent.md)** Use a dedicated primary agent to coordinate your workflows.
 - **Run a saved workflow.** Start with `/wf-list`, learn what a workflow does with `/wf-explain <name>`, or invoke its matching slash command. Use `/wf-export <name>` to copy a built-in before customizing it. See [saved workflows and examples](docs/workflows.md).
 - **Work through a spec.** Ask the agent to use Ultracode to plan and implement a spec as a roadmap. Independent milestones can run in parallel in linked Git worktrees; dependent ones wait for verified prerequisites. Milestone commits are local; these workflows don't push. See [roadmaps](skills/ultracode/references/roadmaps.md).
 - **Tune models and permissions.** By default, workflow agents use the initiating session's model. The reader, writer, reviewer and verifier tiers let you select models and restrict permissions per call. Native OpenCode permissions still apply. Workflow agents can use tools and change your workspace if the task and permissions allow it; start with a trusted workflow in a disposable project if you're experimenting. See [configuration](docs/configuration.md) and [security](docs/security.md).
