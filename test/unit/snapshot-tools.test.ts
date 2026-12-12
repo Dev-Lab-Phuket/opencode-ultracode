@@ -53,6 +53,8 @@ test('cold sidebar snapshots over many live attempts use stored inspections and 
 test('one deferred host stream refreshes both tabs without transcript calls; full view remains native',()=>fixture(12,2,async(_store,service)=>{
  let ready!:()=>void,publish!:()=>void,applied!:()=>void;
  const started=new Promise<void>(r=>{ready=r;}),events=new Promise<void>(r=>{publish=r;}),updated=new Promise<void>(r=>{applied=r;});
+ let publishLate!:()=>void,appliedLate!:()=>void;
+ const lateEvents=new Promise<void>(r=>{publishLate=r;}),lateUpdated=new Promise<void>(r=>{appliedLate=r;});
  const abort=new AbortController(),other=new AbortController(),reads:string[]=[],tokens={input:4,output:2};let streams=0,peak=0,concurrent=0;
  let subscription:Parameters<Context['event']['subscribe']>[0];
  const ctx={options:{},event:{async *subscribe(options:{signal:AbortSignal}){subscription=options;const {signal}=options;streams++;ready();await events;
@@ -62,10 +64,12 @@ test('one deferred host stream refreshes both tabs without transcript calls; ful
    yield emit('session.step.started',{started:10});yield emit('session.usage.updated',{tokens,cost:0});
    yield emit('session.retry.scheduled',{at:Date.now()+120000,attempt:2,error:{message:'Retrying'}});
    for(let i=0;i<25;i++)yield emit('session.tool.input.started',{id:'tool-'+i,name:'read'});
-   yield emit('session.tool.progress',{id:'tool-0'});
+   yield emit('session.tool.progress',{id:'tool-5'});
    yield emit('session.tool.progress',{id:'tool-24',metadata:{title:'Live title',input:'private'}});
   }
-  applied();if(!signal.aborted)await new Promise<void>(r=>signal.addEventListener('abort',()=>r(),{once:true}));
+  applied();await lateEvents;
+  yield {type:'session.tool.progress',created:Date.now(),data:{sessionID:'child-11-1',id:'tool-0'}};
+  appliedLate();if(!signal.aborted)await new Promise<void>(r=>signal.addEventListener('abort',()=>r(),{once:true}));
  }},session:{get:async({sessionID}:{sessionID:string})=>({title:'Lead',parentID:sessionID==='tab-b'?'origin':undefined,outcome:'succeeded'}),context:async({sessionID}:{sessionID:string})=>{
   reads.push(sessionID);peak=Math.max(peak,++concurrent);try{await Bun.sleep(1);return [{type:'assistant',time:{created:10,completed:20},tokens,cost:0,content:[{type:'tool',name:'read',state:{status:'completed',title:'Native title'}}]}];}finally{concurrent--;}
  }}} as unknown as Context;
@@ -77,11 +81,14 @@ test('one deferred host stream refreshes both tabs without transcript calls; ful
   for(const [request,agent] of [[input,0],[tabB,11]] as const){const refreshed=(await viewSnapshot(ctx,service,request)).runs[0]!.agents[agent]!;
    expect(refreshed).toMatchObject({current:'Live title',startedAt:10,usage:{inputTokens:4,outputTokens:2,cost:0},providerRetry:{attempt:2,reason:'Retrying'}});expect(refreshed.attempts.at(-1)?.tools).toHaveLength(20);expect(refreshed.attempts.at(-1)?.toolsTotal).toBe(25);
   }
+  publishLate();await lateUpdated;
+  const late=(await viewSnapshot(ctx,service,tabB)).runs[0]!.agents[11]!.attempts.at(-1);
+  expect(late?.tools).toHaveLength(20);expect(late?.toolsTotal).toBe(26);
   expect(streams).toBe(1);expect(reads).toHaveLength(0);
   expect((await viewSnapshot({...ctx,options:{sidebarLiveInspection:false}},service,input)).runs[0]?.agents[0]?.current).toBe('Stored title');
   const full=(await viewSnapshot(ctx,service,{...input,view:'full'})).runs[0]!;
   expect(reads).toHaveLength(24);expect(peak).toBeLessThanOrEqual(8);expect(full.agents[11]!.attempts[0]?.tools[0]?.title).toBe('Native title');expect(full.agents[11]?.endedAt).toBe(20);
- }finally{publish();abort.abort();other.abort();}
+ }finally{publish();publishLate();abort.abort();other.abort();}
 }));
 
 test('a sidebar poll resubscribes after the host inspection stream rejects without aborting',()=>fixture(1,1,async(_store,service)=>{
@@ -93,7 +100,7 @@ test('a sidebar poll resubscribes after the host inspection stream rejects witho
  try{
   await poll();await Bun.sleep(0);expect(streams).toBe(1);expect(abort.signal.aborted).toBe(false);
   await poll();await Bun.sleep(0);expect(streams).toBe(2);
-  expect((await poll()).runs[0]?.agents[0]?.current).toBe('After reconnect');
+  const agent=(await poll()).runs[0]?.agents[0];expect(agent?.current).toBe('After reconnect');expect(agent?.attempts.at(-1)?.toolsTotal).toBe(1);
  }finally{abort.abort();}
 }));
 

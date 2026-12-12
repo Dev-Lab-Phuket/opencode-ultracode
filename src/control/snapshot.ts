@@ -37,7 +37,7 @@ const SETTLED_VIEWS_MAX=5000;
 const liveViews=new Map<string,{at:number;agent:Record<string,unknown>;ok:boolean|undefined}>();
 type ProviderRetry={at:number;attempt:number;reason:string};
 type OutcomeSummary={ok:boolean;usage?:ReturnType<typeof nativeUsage>;error?:{code:string;message:string;output?:string}};
-type LiveInspection={at:number;startedAt?:number;endedAt?:number;usage?:OutcomeSummary['usage'];providerRetry?:ProviderRetry|null;tools:Map<string,ToolSummary>;seenToolIds:Set<string>};
+type LiveInspection={at:number;startedAt?:number;endedAt?:number;usage?:OutcomeSummary['usage'];providerRetry?:ProviderRetry|null;tools:Map<string,ToolSummary>;toolsTotal:number};
 const attemptViews=new Map<string,{tools:ToolSummary[];usage:unknown}>();
 const sidebarViews=new Map<string,LiveInspection>();
 const toolEventStates=new Map([['session.tool.input.started','pending'],['session.tool.called','running'],['session.tool.progress','running'],['session.tool.success','completed'],['session.tool.failed','error']]);
@@ -45,14 +45,14 @@ const inspectionEvents=['session.step.started','session.execution.succeeded','se
 function observeInspection(store:Store,prefix:string,event:{type:string;created:number;data:unknown}){
  const data=event.data as {sessionID?:string;id?:string;assistantMessageID?:string;name?:string;metadata?:Record<string,unknown>;started?:number;tokens?:{input:number;output:number};cost?:number;attempt?:number;at?:number;error?:{message?:string}};
  if(!data.sessionID||!store.db.query('SELECT 1 FROM owned_sessions WHERE session_id=?').get(data.sessionID))return;
- const key=prefix+data.sessionID,live=sidebarViews.get(key)??{at:event.created,tools:new Map<string,ToolSummary>(),seenToolIds:new Set<string>()};
+ const key=prefix+data.sessionID,live=sidebarViews.get(key)??{at:event.created,tools:new Map<string,ToolSummary>(),toolsTotal:0};
  if(event.type==='session.step.started'){live.startedAt??=data.started??event.created;delete live.endedAt;live.providerRetry=null;}
  else if(event.type.startsWith('session.execution.')){live.endedAt=event.created;live.providerRetry=null;}
  else if(event.type==='session.usage.updated')live.usage=nativeUsage([data]);
  else if(event.type==='session.retry.scheduled'&&typeof data.at==='number')live.providerRetry={at:data.at,attempt:data.attempt??0,reason:String(data.error?.message??'provider retry').slice(0,200)};
  else if(data.id){const id=(data.assistantMessageID??'')+':'+data.id,prior=live.tools.get(id),title=short(data.metadata?.title)??prior?.title;
-  live.seenToolIds.add(id);
-  if(!prior&&live.tools.size>=20)live.tools.delete(live.tools.keys().next().value!);
+  // Late updates to an evicted tool may count again; only retained IDs are deduplicated.
+  if(!prior){live.toolsTotal++;if(live.tools.size>=20)live.tools.delete(live.tools.keys().next().value!);}
   live.tools.set(id,{tool:short(data.name)??prior?.tool??'Unknown',state:toolEventStates.get(event.type)!,...(title?{title}:{})});}
  live.at=Math.max(live.at,event.created);remember(sidebarViews,key,live);
 }
@@ -178,7 +178,7 @@ async function viewSnapshotDetails(ctx:Context,service:ControlService,input:stri
      const live=liveSidebar&&isCurrent?sidebarViews.get(livePrefix+attempt.session_id):undefined;
      const retry=observed?.providerRetry;if(isCurrent&&retry)providerRetry={...retry,at:Date.parse(retry.at)};
      if(live){startedAt=live.startedAt??null;endedAt=live.endedAt??null;if(running.has(call.state)&&live.at>=(Date.parse(observed?.observedAt??'')||0)){
-       toolsTotal=Math.max(toolsTotal,live.seenToolIds.size);
+       toolsTotal=Math.max(toolsTotal,live.toolsTotal);
       if(live.tools.size)tools=[...live.tools.values()].map(t=>({...t}));usage=live.usage?{...live.usage}:usage;if(live.providerRetry!==undefined)providerRetry=live.providerRetry&&{...live.providerRetry};}}
      toolsTotal=Math.max(toolsTotal,tools.length);
     }else if(memo){tools=memo.tools;usage=memo.usage as typeof usage;toolsTotal=tools.length;}
