@@ -5,6 +5,8 @@ import {publicInspection,boundInspections,attemptInspection} from '../../src/con
 export async function installInspectionProbe(ctx:Context){return ctx.rpc.register({id:'ultracode.inspection.fixture',methods:{probe:{input:{type:'object'},output:{type:'object'}}},events:{}},{probe:async(input)=>{
  try{
  const services=(globalThis as typeof globalThis&{[key:symbol]:unknown})[Symbol.for('ultracode.workflow-services.v1')] as Map<string,{service:ControlService}>;const requested=(input as {id:string}).id;const service=[...services.values()].find(s=>{try{return !!s.service.store.get(requested);}catch{return false;}})!.service,store=service.store,id=service.resolve(requested),call=store.calls(id)[0]!;
+ // The terminal snapshot can be visible before the workflow finishes its own inspection refresh.
+ await service.wait(id);
  const adapters=(service as unknown as {adapters:Map<string,unknown>}).adapters,prior=adapters.get(id),prepared={runId:id,ordinal:call.ordinal,attemptId:call.attempt_id,sessionId:call.session_id,inputId:call.input_id,epoch:call.owner_epoch,spec:JSON.parse(call.spec)};
  const observe=(count:number)=>({permissions:[],activity:Array.from({length:count},(_,i)=>({id:'tool-'+i,tool:'shell',state:{status:'completed',input:{command:'x'.repeat(9000)},output:'y'.repeat(5000)}})),usage:{inputTokens:123,outputTokens:7,cost:0},session:{outcome:'completed',model:{providerID:'control-fixture',id:'fixture'}}});
  try{

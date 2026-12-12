@@ -202,9 +202,13 @@ export default Plugin.define({
         if (!disposed && sessionID === viewedSession()) setError("Status unavailable · /workflows to retry")
       } finally { if (pendingFor === sessionID) pendingFor = undefined; schedule() }
     }
-    async function details(id: string) {
-      const item = runs().find(item => item.id === id)
-      if (!item) return
+    async function details(id: string, selected?: Run) {
+      let item = selected ?? runs().find(item => item.id === id)
+      const sessionID = viewedSession()
+      if (!selected && sessionID) {
+        try { const response = await rpc.snapshot({ scope: "session", sessionID, view: "full" }, { location: context.location ?? context.data.location.default(), signal: abort.signal }) as { runs: Run[] }; item = response.runs.find(run => run.id === id) ?? item } catch { /* Keep journal details if the full view is unavailable. */ }
+      }
+      if (!item || disposed || sessionID !== viewedSession()) return
       const message = runDetails(item)
       context.ui.dialog.set({ size: "large" })
       context.ui.dialog.show(() => <box flexDirection="column" padding={1}>
@@ -216,14 +220,15 @@ export default Plugin.define({
       </box>)
     }
     async function picker(scope: "session" | "all" = "session") {
+      const sessionID = viewedSession()
       await refresh()
+      if (disposed || sessionID !== viewedSession()) return
       let pickerRuns = runs()
-      if (scope === "all") {
-        try {
-          const response = await rpc.snapshot({ scope: "all" }, { location: context.location ?? context.data.location.default(), signal: abort.signal }) as { runs: Run[] }
-          pickerRuns = response.runs
-        } catch { context.ui.toast.show({ message: "Project workflows unavailable.", variant: "error" }); return }
-      }
+      try {
+        const response = await rpc.snapshot({ scope, ...(scope === "session" && sessionID ? { sessionID } : {}), view: "full" }, { location: context.location ?? context.data.location.default(), signal: abort.signal }) as { runs: Run[] }
+        pickerRuns = response.runs
+      } catch { if (scope === "all") { context.ui.toast.show({ message: "Project workflows unavailable.", variant: "error" }); return } }
+      if (disposed || sessionID !== viewedSession()) return
       const items = sidebarRuns(pickerRuns, now(), { superseded: true })
       const allRuns = items
       const origin = (item: Run) => scope === "all" ? " · " + plain(item.originTitle ?? item.originSessionID ?? "Session unavailable") : ""
@@ -241,7 +246,7 @@ export default Plugin.define({
       const actionBindings = [{ action: "pause", bind: "ctrl+u" }, { action: "resume", bind: "ctrl+r" }, { action: "stop", bind: "ctrl+x" }, { action: "retry", bind: "ctrl+t" }].filter(binding => allRuns.some(item => available(item).includes(binding.action)))
       const chosen = await context.ui.dialog.select({ title: scope === "all" ? "Ultracode · All in project" : "Ultracode workflows", options, actions: [
         { bind: "ctrl+a", title: scope === "all" ? "This session" : "All in project", onTrigger: () => { context.ui.dialog.clear(); void picker(scope === "all" ? "session" : "all") } },
-        { bind: "ctrl+d", title: "Details", onTrigger: value => { context.ui.dialog.clear(); void details(selectedItem(value)?.id ?? "") } },
+        { bind: "ctrl+d", title: "Details", onTrigger: value => { context.ui.dialog.clear(); const item = selectedItem(value); if (item) void details(item.id, item) } },
         { bind: "space", title: "Toggle steps", onTrigger: value => pickerDisclosure(value) },
         { bind: "right", title: "Expand", onTrigger: value => pickerDisclosure(value, true) },
         { bind: "left", title: "Collapse", onTrigger: value => pickerDisclosure(value, false) },

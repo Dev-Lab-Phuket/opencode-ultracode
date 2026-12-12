@@ -53,7 +53,7 @@ test('reader exclusion defers archival across awaits and rollback leaves no part
 }));
 test('independent durable child ownership survives archive and a fresh boundary',()=>fixture(async(s,c)=>{
  await seed(s,'r');runRetentionMaintenance(s,policy,()=>now,['r']);const hooks:((e:{sessionID:string})=>Promise<void>)[]=[];const ctx={tool:{hook:async(_n:string,f:typeof hooks[number])=>{hooks.push(f);}},session:{hook:async(_n:string,f:typeof hooks[number])=>{hooks.push(f);}},permission:{hook:async(_n:string,f:typeof hooks[number])=>{hooks.push(f);}}} as never;
- await installOwnershipBoundary(ctx,s);for(const hook of hooks)expect(hook({sessionID:'child-r'})).rejects.toThrow('OWNED_CHILD_RECONNECT_BLOCKED');expect(assertActionFamily(ctx,c,'child-r','origin')).rejects.toThrow('ACTION_OWNED_CHILD_DENIED');expect(s.db.query('SELECT * FROM owned_sessions').all()).toHaveLength(1);
+ await installOwnershipBoundary(ctx,s);expect(hooks).toHaveLength(3);for(const hook of hooks)await expect(hook({sessionID:'child-r'})).rejects.toThrow('OWNED_CHILD_RECONNECT_BLOCKED');await expect(assertActionFamily(ctx,c,'child-r','origin')).rejects.toThrow('ACTION_OWNED_CHILD_DENIED');expect(s.db.query('SELECT * FROM owned_sessions').all()).toHaveLength(1);
 }));
 test('scheduler continues bounded batches past protected rows without waiting another interval',()=>fixture(async(s)=>{
  for(let i=0;i<4;i++)await seed(s,'r'+i);const scheduler=new RetentionScheduler(s,policy,()=>now);await scheduler.tick();await scheduler.tick();await scheduler.tick();await scheduler.tick();expect(s.db.query('SELECT * FROM run_archives').all()).toHaveLength(3);expect(archivedRun(s,'r3')).toBeNull();await scheduler.close();

@@ -38,6 +38,19 @@ function restarting(role='writer'){
  return {...f,entries,deliveries,probes:()=>probes};
 }
 
+function reconnectRefusal(f:ReturnType<typeof restarting>,message='OWNED_CHILD_RECONNECT_BLOCKED',type='tool.execution'){f.session.outcome='failed';f.messages.splice(1,2,{...idle('failed'),error:{type,message}});}
+ test('reconcile hands a reconnect refusal arriving between inspections to the attempt observer',async()=>{
+  const f=restarting();f.messages.splice(1);delete (f.session as any).outcome;
+  let reads=0;f.adapter.ctx.session.get=async()=>{if(++reads===2)reconnectRefusal(f);return {...f.session};};
+  const prompt=f.adapter.ctx.session.prompt;f.adapter.ctx.session.prompt=async(request:any)=>{const answer=await prompt(request);if(request.resume){f.session.outcome='succeeded';f.messages.push({id:'final',type:'assistant',content:[{type:'text',text:'done'}],time:{created:12,completed:13}},{...idle(),time:{created:14}});}return answer;};
+  delete f.adapter.attempt;const result=await f.adapter.reconcile(f.p);expect(result.status).toBe('running');
+  expect(await result.attempt.result).toMatchObject({ok:true,output:'done'});expect(f.deliveries.map(d=>d.resume)).toEqual([false,true]);
+ });
+ for(const [type,message] of [['tool.execution','diagnostic: OWNED_CHILD_RECONNECT_BLOCKED: quoted from another error'],['provider.error','tool.execution: OWNED_CHILD_RECONNECT_BLOCKED']] as const)test('an unrelated '+type+' failure still settles as NATIVE_FAILED',async()=>{
+  const f=restarting();reconnectRefusal(f,message,type);delete f.adapter.attempt;
+  expect(await f.adapter.attempt({prepared:f.p}).result).toMatchObject({ok:false,error:{code:'NATIVE_FAILED',outcomeCertainty:'known_terminal'}});expect(f.deliveries).toEqual([]);
+ });
+
 function progressionGate(f:ReturnType<typeof restarting>){
  const r:any={milestones:[{id:'base',status:'verified',dependsOn:[],evidence:[]},{id:'work',status:'in_progress',dependsOn:['base'],evidence:[]}]};
  f.adapter.config.assertDispatch=()=>assertProgression(r,{roadmapId:'plan',milestoneId:'work'});

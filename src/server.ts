@@ -1,6 +1,7 @@
 import {Plugin} from '@opencode/plugin';
 import type {Context} from '@opencode/plugin/promise/plugin';
-import {homedir} from 'node:os';import {join} from 'node:path';
+import {homedir} from 'node:os';import {isAbsolute,join} from 'node:path';
+import {constants} from 'node:fs';import {open} from 'node:fs/promises';
 import {type Store,projectCapacity,HANDED_OVER} from './storage/store';import {ControlService} from './control/service';
 import {launchPresentation} from './control/display';
 import {installOwnershipBoundary} from './host/ownership';import {installDurableAdapter,proposeNativeRun} from './host/durable';import {nativeDelivery} from './host/delivery';import {RunSessions} from './host/run-session';import {installRelay} from './host/relay';import {invokingWorkspace} from './workspaces/invoking';import {dispatchControl,type ControlRequest} from './cli/commands';import {object,canonical,type JSONValue} from './contracts/json';import type {Rule} from './host/policy';
@@ -31,7 +32,7 @@ type LaunchTool=Parameters<typeof assertLaunch>[1];
 function endpoint(service:ControlService){return {
  async run(ctx:Context,input:unknown,tool:LaunchTool){if(service.store.retired)throw Error(HANDED_OVER);await assertLaunch(ctx,tool,'ultracode_run');return {content:await runNative(ctx,service,tool.sessionID,object(input))};},
  action:(ctx:Context,input:unknown)=>actionRequest(ctx,service,input),
- snapshot(ctx:Context,input:unknown){const value=object(input);if(value.sessionID!==undefined&&typeof value.sessionID!=='string')throw Error('SESSION_ID_REQUIRED');if(value.scope!==undefined&&value.scope!=='session'&&value.scope!=='all')throw Error('SNAPSHOT_SCOPE');if(value.view!==undefined&&value.view!=='sidebar'&&value.view!=='full')throw Error('SNAPSHOT_VIEW');return viewSnapshot(ctx,service,{sessionID:value.sessionID as string|undefined,scope:value.scope as 'session'|'all'|undefined,view:value.view as 'sidebar'|'full'|undefined});},
+ snapshot(ctx:Context,input:unknown,inspectionSignal?:AbortSignal){const value=object(input);if(value.sessionID!==undefined&&typeof value.sessionID!=='string')throw Error('SESSION_ID_REQUIRED');if(value.scope!==undefined&&value.scope!=='session'&&value.scope!=='all')throw Error('SNAPSHOT_SCOPE');if(value.view!==undefined&&value.view!=='sidebar'&&value.view!=='full')throw Error('SNAPSHOT_VIEW');return viewSnapshot(ctx,service,{sessionID:value.sessionID as string|undefined,scope:value.scope as 'session'|'all'|undefined,view:value.view as 'sidebar'|'full'|undefined},inspectionSignal);},
  roadmaps:(ctx:Context,input:unknown)=>roadmapList(ctx,service,input,'sidebar'),
  roadmap:(ctx:Context,input:unknown)=>roadmapRequest(ctx,service,input,undefined,'sidebar'),
  library:(ctx:Context,origin:string,input:Record<string,unknown>)=>libraryAction(ctx,service.store,origin,input),
@@ -119,10 +120,29 @@ function deferHandover(ctx:Context,ownership:ProjectOwner,hosts:LiveHosts){
  });
  return async()=>{cancel();pending.delete(candidate);if(!pending.size&&candidates.get(root)===pending)candidates.delete(root);await takingOver;};
 }
+// Context has no logger. Append only to an existing regular host log; never create one or follow its symlink.
+export function viewRpcLogger(directory:string,fallback:(message:string)=>void=message=>console.warn(message)){
+ const main=join(directory,'opencode.log'),local=join(directory,'opencode-local.log');
+ return async (message:string)=>{try{
+  const flags=constants.O_WRONLY|constants.O_APPEND|constants.O_NOFOLLOW|constants.O_NONBLOCK;
+  const fd=await open(main,flags).catch(error=>{if(error.code!=='ENOENT')throw error;return open(local,flags);});
+  try{if(!(await fd.stat()).isFile())throw Error('HOST_LOG_UNAVAILABLE');await fd.writeFile('timestamp='+new Date().toISOString()+' level=WARN role=server service=ultracode message='+JSON.stringify(message)+'\n');}finally{await fd.close();}
+ }catch{fallback(message);}};
+}
+export function viewRpcTiming(value:unknown,log:(message:string)=>void|Promise<void>=message=>console.warn(message)){
+ const threshold=value===undefined?250:value;
+ if(typeof threshold!=='number'||!Number.isSafeInteger(threshold)||threshold<0)throw Error('SLOW_VIEW_RPC_MS');
+ return async <T>(name:string,run:()=>Promise<T>):Promise<T>=>{
+  if(!threshold)return run();
+  const start=performance.now();try{return await run();}finally{const ms=performance.now()-start;if(ms>=threshold)void Promise.resolve().then(()=>log('[ultracode] slow RPC '+name+' '+ms.toFixed(1)+' ms')).catch(()=>{});}
+ };
+}
 export async function setupServer(ctx:Context){
  checkHostCapabilities(ctx);
  if(process.platform!=='darwin'||process.arch!=='arm64')throw Error('PLATFORM_UNSUPPORTED');
  ctx=await resolvePluginOptions(ctx);
+ const dataHome=process.env.XDG_DATA_HOME,timeViewRpc=viewRpcTiming(ctx.options.slowViewRpcMs,viewRpcLogger(join(dataHome&&isAbsolute(dataHome)?dataHome:join(homedir(),'.local','share'),'opencode','log')));
+ if(ctx.options.sidebarLiveInspection!==undefined&&typeof ctx.options.sidebarLiveInspection!=='boolean')throw Error('SIDEBAR_LIVE_INSPECTION_BOOLEAN');
  const releaseWorkflowLimit=registerWorkflowLimit(ctx.options.maxConcurrentWorkflows);try{
  const relayRegistration=await installRelay(ctx);
  const stopRoleAgents=await (async()=>{try{return await (await import('./host/role-agents')).installRoleAgents(ctx);}catch(error){await relayRegistration.dispose();throw error;}})();
@@ -187,8 +207,9 @@ export async function setupServer(ctx:Context){
  const library=await installLibrary(ctx,(origin,input)=>request(dispatch=>dispatch.library(ctx,origin,input)));regs.push({dispose:()=>library.close()});
  regs.push(await ctx.rpc.register({id:'ultracode.actions.v1',methods:{request:{input:{type:'object',properties:{sessionID:{type:'string'},action:{type:'string',enum:['pause','resume','stop','retry','dismiss','undismiss']},id:{type:'string'}},required:['sessionID','action','id'],additionalProperties:false},output:{type:'object',properties:{text:{type:'string'}},required:['text']},errors:actionErrors}},events:{}},{request:async(input,c)=>{try{return await request(dispatch=>dispatch.action(ctx,input));}catch(error){const failure=actionFailure(error);return c.error('action.rejected',failure.message,{code:failure.code});}}}));
  regs.push(await ctx.tool.transform(editor=>editor.add({name:'ultracode_run',description:'Run source, scriptPath or a saved workflow in the background. Explicit roadmap bindings require verified transitive dependencies. roadmapIntent verification or repair targets only the bound unresolved milestone, not downstream implementation. A roadmapPlan may persist progression with verifyExistingFirst and repairTargets. Retries preserve binding and intent; finish with top-level roadmapVerification covering acceptance. Optional workspace selects a subdirectory or linked Git worktree.',input:{type:'object',properties:{budget:{type:'integer',minimum:1},workflow:{type:'string'},source:{type:'string'},scriptPath:{type:'string'},resumeFromRunId:{type:'string'},title:{type:'string'},workspace:{type:'string'},roadmapId:{type:'string'},milestoneId:{type:'string'},roadmapIntent:{type:'string',enum:['implementation','verification','repair']},roadmapPlan:{type:'object',properties:{title:{type:'string',maxLength:240},specRef:{type:'string',maxLength:4096},reason:{type:'string',maxLength:4096},progression:progressionProperties,milestones:{type:'array',maxItems:100,items:{type:'object',properties:{id:{type:'string'},title:{type:'string'},goal:{type:'string'},acceptance:{type:'array',items:{type:'string'}},dependsOn:{type:'array',items:{type:'string'}}},required:['id','title','goal','acceptance','dependsOn'],additionalProperties:false}}},required:['title','milestones'],additionalProperties:false},args:{}},additionalProperties:false},options:{codemode:false},execute:(input,tool)=>request(dispatch=>dispatch.run(ctx,input,tool))})));
- regs.push(await ctx.rpc.register({id:'ultracode.view.v1',methods:{snapshot:{input:{type:'object',properties:{sessionID:{type:'string'},scope:{type:'string',enum:['session','all']},view:{type:'string',enum:['sidebar','full']}},additionalProperties:false},output:{type:'object'}}},events:{}},{snapshot:input=>request(dispatch=>dispatch.snapshot(ctx,input))}));
- regs.push(await ctx.rpc.register({id:'ultracode.roadmaps',methods:{list:{input:{type:'object',properties:{sessionId:{type:'string'}},additionalProperties:false},output:{type:'object'}}},events:{}},{list:input=>request(dispatch=>dispatch.roadmaps(ctx,input))}));
+ const inspectionAbort=new AbortController();regs.push({dispose:async()=>{inspectionAbort.abort();}});
+ regs.push(await ctx.rpc.register({id:'ultracode.view.v1',methods:{snapshot:{input:{type:'object',properties:{sessionID:{type:'string'},scope:{type:'string',enum:['session','all']},view:{type:'string',enum:['sidebar','full']}},additionalProperties:false},output:{type:'object'}}},events:{}},{snapshot:input=>timeViewRpc('ultracode.view.v1/snapshot',()=>request(dispatch=>dispatch.snapshot(ctx,input,inspectionAbort.signal)))}));
+ regs.push(await ctx.rpc.register({id:'ultracode.roadmaps',methods:{list:{input:{type:'object',properties:{sessionId:{type:'string'}},additionalProperties:false},output:{type:'object'}}},events:{}},{list:input=>timeViewRpc('ultracode.roadmaps/list',()=>request(dispatch=>dispatch.roadmaps(ctx,input)))}));
  regs.push(await ctx.rpc.register({id:'ultracode.roadmap',methods:{request:{input:{type:'object',properties:roadmapProperties,required:['sessionId','operation'],additionalProperties:false},output:{type:'object'}}},events:{}},{request:input=>request(dispatch=>dispatch.roadmap(ctx,input))}));
  regs.push(await ctx.tool.transform(editor=>editor.add({name:'ultracode_control',description:'Inspect/control workflows and catalogs. inspect returns the full run result in 16384-character pages: pass input.resultOffset (result.nextOffset) for the next page. Retention: action retention with input {operation:report|apply|compact,confirm?,familyIds?}. Report is read-only; apply archives and reclaims obsolete private artifacts/scripts; compact is explicit idle-only SQLite reclamation. Mutations require confirm:true and native maintenance permission from the same-project root session. Dismiss terminal workflows without deleting history; undismiss restores visibility by run ID. Roadmaps: action roadmap with input {operation:list|get|history|create|select|update|milestone-update|link-run,roadmapId?,milestoneId?,expectedRevision?,reason?,title?,specRef?,milestones?,patch?,runId?,before?,limit?}. get returns milestone summaries; get with milestoneId returns paged full evidence (exclusive before index, limit 1..100, default 20). Writes return compact acknowledgements. history is read-only, paginated by exclusive before revision with limit 1..200 (default 50). Updates require expectedRevision and reason. link-run attaches an existing unbound workflow and observes its outcome. Verification evidence may retire obsolete checks with retires:[{command,reason}].',input:{type:'object',properties:{name:{type:'string'},overwrite:{type:'boolean'},action:{type:'string',enum:['runs','status','inspect','pause','resume','stop','dismiss','undismiss','list','explain','export','lint','roadmap','retention']},id:{type:'string'},input:{type:'object',additionalProperties:true}},required:['action'],additionalProperties:false},options:{codemode:false},execute:(input,tool)=>request(dispatch=>dispatch.control(ctx,input,tool))})));
  // Unattended agents cannot ask questions; this narrow tool records task/environment problems for the lead.
