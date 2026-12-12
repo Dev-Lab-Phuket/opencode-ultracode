@@ -2,6 +2,7 @@ import type {Context} from '@opencode/plugin/promise/plugin';
 import * as Tool from '@opencode/plugin/promise/tool';
 import type {Store} from '../storage/store';
 import {handoverInProgress} from './project-owner';
+export const OWNED_CHILD_RECONNECT_BLOCKED='OWNED_CHILD_RECONNECT_BLOCKED';
 interface Boundary {authorize(sessionID:string,guard:()=>Promise<void>):()=>void}
 const boundaries=new WeakMap<Context,WeakMap<Store,Promise<Boundary>>>();
 const shared=globalThis as typeof globalThis&{[key:symbol]:unknown};const key=Symbol.for('ultracode.child-guards.v1');shared[key]??=new Map<string,Map<string,()=>Promise<void>>>();const guardsByRoot=shared[key] as Map<string,Map<string,()=>Promise<void>>>;
@@ -15,7 +16,8 @@ export function installOwnershipBoundary(ctx:Context,store:Store):Promise<Bounda
   const ownedIDs=new Set((store.db.query('SELECT session_id FROM owned_sessions').all() as {session_id:string}[]).map(row=>row.session_id));
   const once=async(sessionID:string)=>{
    store.assertOwner();const guard=activeGuards.get(sessionID);
-   if(!guard)throw new Tool.Error({message:'OWNED_CHILD_RECONNECT_BLOCKED'});
+   // Binding a guard does not arbitrate the host's startup drain against our restart continuation.
+   if(!guard)throw new Tool.Error({message:OWNED_CHILD_RECONNECT_BLOCKED});
    await guard();
   };
   const check=async(sessionID:string)=>{

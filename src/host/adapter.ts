@@ -15,6 +15,7 @@ import {validateWorkspacePlacement} from '../workspaces/invoking';
 import {nativeUsage,terminalConsistent} from '../agents/usage';
 import {parseAgentOutput,JSON_INSTRUCTION} from './output';
 import {nativeFailureReason} from './native-failure';
+import {OWNED_CHILD_RECONNECT_BLOCKED} from './ownership';
 import {classifyLimit,settledProviderError} from './limits';
 import {isolationPushDenied} from '../workspaces/git';
 import type {Isolation} from '../workspaces/agent-isolation';
@@ -28,6 +29,7 @@ type Session=Awaited<ReturnType<Context['session']['get']>>;
 const digest=(value:unknown)=>createHash('sha256').update(canonical(value)).digest('hex');
 // Host transcripts grow without bound; compare them by fingerprint, never through the bounded journal encoder.
 const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)??'null').digest('hex');
+const reconnectRefusal=(error:{type:string;message:string}|undefined)=>error?.message===OWNED_CHILD_RECONNECT_BLOCKED&&(error.type==='tool.execution'||error.type==='session.context');
 const agentPrompt=(p:Prepared,prompts:string[]=[])=>[p.spec.prompt,...prompts,...(p.spec.outputSchema===undefined?[]:['Return only the JSON object, no prose before or after.'])].join('\n\n');
 type SessionAgent=Awaited<ReturnType<Context["agent"]["get"]>>["data"];
 export interface NativeRun {
@@ -260,18 +262,20 @@ export class OpenCodeAdapter implements DurableAdapter {
   const state=await this.inspectNative(p,readOnly);this.continuationProgress??=new Map();
   const current=state.continuationProgress,previous=this.continuationProgress.get(p.sessionId);
   if(current){if(previous?.input===current.input&&previous.progress!==current.progress){this.admitted??=new Set();this.admitted.add(p.sessionId);const wait=this.idleWaits?.get(p.sessionId);wait?.abort.abort();this.idleWaits?.delete(p.sessionId);}this.continuationProgress.set(p.sessionId,current);}
-  const recovered=this.config.autoResume===true&&!this.admitted?.has(p.sessionId),recoveryTools=recovered&&!!(state.interruptedTurn||state.unresolvedTools)&&!this.revoked.has(p.sessionId);
+  const recovered=this.config.autoResume===true&&!this.admitted?.has(p.sessionId);
+  const recoveryTools=(state.reconnectBlocked||recovered&&!!(state.interruptedTurn||state.unresolvedTools))&&!this.revoked.has(p.sessionId);
   const continuation=recovered&&!recoveryTools?this.config.restartContinuation?.(p).at(-1):undefined;
   const signature=recoveryTools?digest(['interrupted-tools',state.interruptedTurn??p.inputId]):continuation?digest(['restart-continuation',continuation.id]):digest([state.session.outcome??null,state.session.time?.idle??null,state.idleCurrent??false,state.progress??null,state.usage]);const now=Date.now();let observation=this.observations.get(p.sessionId);
   if(!observation||observation.signature!==signature){observation={signature,since:now,polls:0};this.observations.set(p.sessionId,observation);}observation.polls=Math.min(observation.polls+1,1000000);
   // Record the original uncertain-turn deadline BEFORE native activity/terminal proof.
   if((recoveryTools||continuation)&&!state.value&&this.config.recoveryObservation)observation.since=this.config.recoveryObservation(p,signature,observation.since);
   const nativeWait=state.permissions.length>0||(!!state.retry&&state.retry.at>now-60000);
-  const inactive=recoveryTools&&!nativeWait?await this.nativeInactive(p,signature):undefined;
+  const recoverRefusal=this.config.autoResume===true&&this.config.resumeInterruptedTools!==false;
+  const inactive=recoveryTools&&!nativeWait&&(!state.reconnectBlocked||recoverRefusal)?await this.nativeInactive(p,signature):undefined;
   const waiting=nativeWait||(recoveryTools?inactive===false:(state.unresolvedTools&&!state.staleTools)||(!state.idleCurrent&&state.runningTools));
   if(waiting&&!recoveryTools)observation.since=now;
   const unchangedMs=Math.min(now-observation.since,86400000),expired=!state.value&&!waiting&&unchangedMs>=(p.spec.stallMs??this.config.stallMs??600000);
-  const uncertainTools=state.staleTools||recoveryTools||(this.config.autoResume===true&&(this.config.restartContinuation?.(p).length??0)>0&&state.activity.length>0);
+  const uncertainTools=state.reconnectBlocked||state.staleTools||recoveryTools||(this.config.autoResume===true&&(this.config.restartContinuation?.(p).length??0)>0&&state.activity.length>0);
   return {...state,inactive,value:expired&&uncertainTools?this.toolOutcomeUnknown(state.usage):state.value,stalled:expired&&!uncertainTools,...(!state.value&&unchangedMs>=30000?{diagnostic:{code:'SETTLEMENT_NO_PROGRESS',polls:observation.polls,unchangedMs,suspended:this.suspended,outcome:state.session.outcome??null}}:{})};
  }
  private async inspectNative(p:Prepared,readOnly=false){
@@ -313,6 +317,12 @@ export class OpenCodeAdapter implements DurableAdapter {
   const unfinished=!historicalSettled&&activity.some(t=>!['completed','error'].includes(t.state.status));
   const unresolvedTools=terminalCurrent&&unfinished,staleTools=idleCurrent&&unfinished;
   const interruptedTurn=restartInput&&assistants.some(m=>messages.indexOf(m)>latestUser&&!m.time.completed)?fingerprint([p.inputId,messages[latestUser]?.id,'continuation',assistants.filter(m=>!m.time.completed).map(m=>m.id)]):assistants.some(m=>messages.indexOf(m)>latestUser&&m.content.some(c=>c.type==='tool'&&!['completed','error'].includes(c.state.status)))?fingerprint([p.inputId,messages[latestUser]?.id,assistants.flatMap(m=>m.content.flatMap((c,i)=>c.type==='tool'&&!['completed','error'].includes(c.state.status)?[[m.id,i,c.name]]:[]))]):undefined;
+  // Match the host's structured error, not diagnostic prose that may just quote our marker.
+  const terminalError=idle?.type==='idle'?idle.error??(latestFinal?final?.error:undefined):undefined;
+  if(terminalCurrent&&session.outcome==='failed'&&reconnectRefusal(terminalError)){
+   const turn=interruptedTurn??fingerprint([p.inputId,messages[latestUser]?.id,OWNED_CHILD_RECONNECT_BLOCKED]);
+   return {progress,retry,session,permissions,activity,usage,idleCurrent,unresolvedTools,staleTools,interruptedTurn:turn,runningTools,reconnectBlocked:true,value:undefined};
+  }
   // Historical unresolved effects require native idle proof before a restart-only continuation.
   if(unresolvedTools)return {progress,retry,session,permissions,activity,usage,idleCurrent,unresolvedTools,staleTools,interruptedTurn,runningTools,value:undefined};
   if(users.length<expected.length&&!permissions.length&&!retry&&!runningTools&&!this.revoked.has(p.sessionId)&&!readOnly&&this.dispatchAllowed(p)){await this.repair(p,expected[users.length]!);return {progress,retry,session,permissions,activity,usage,runningTools,value:undefined};}
@@ -396,7 +406,7 @@ export class OpenCodeAdapter implements DurableAdapter {
    this.recoveryAuthority(p);
    if(state.unresolvedTools||state.runningTools||state.interruptedTurn){if(await this.resumeInterruptedTools(p,state))return {status:'running',attempt:this.attempt(this.bindings.get(p.sessionId)!)};return state.value?{status:'failed',value:state.value}:{status:'running',attempt:this.attempt(this.bindings.get(p.sessionId)!)};}
    state=await this.inspect(p);
-   if(state.unresolvedTools)return state.value?{status:'failed',value:state.value}:{status:'running',attempt:this.attempt(this.bindings.get(p.sessionId)!)};
+   if(state.reconnectBlocked||state.unresolvedTools)return state.value?{status:'failed',value:state.value}:{status:'running',attempt:this.attempt(this.bindings.get(p.sessionId)!)};
    if(state.permissions.length||state.retry||(!state.idleCurrent&&state.runningTools))return {status:'running',attempt:this.attempt(this.bindings.get(p.sessionId)!)};
    // Existing effects remain observable; a blocked roadmap never schedules another native turn.
    if(!this.dispatchAllowed(p))return state.value?{status:state.value.ok?'completed':'failed',value:state.value}:{status:'running',attempt:this.attempt(this.bindings.get(p.sessionId)!)};

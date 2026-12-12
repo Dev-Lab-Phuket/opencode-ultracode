@@ -56,7 +56,7 @@ test('sidebar view returns only runs the sidebar shows and reuses settled run vi
  await expect(viewSnapshot(ctx,service,{sessionID:'origin',view:'other' as never})).rejects.toThrow('SNAPSHOT_VIEW');
  // A settled run's view is reused until its journal moves: repeated polls do not rebuild it from the journal.
  let eventReads=0;const query=store.db.query.bind(store.db);
- (store.db as unknown as {query:typeof query}).query=((sql:string)=>{if(sql.startsWith('SELECT type,payload FROM run_events WHERE run_id=? ORDER BY seq'))eventReads++;return query(sql);}) as typeof query;
+ (store.db as unknown as {query:typeof query}).query=((sql:string)=>{if(sql.startsWith('SELECT type,payload FROM (SELECT type,payload,seq FROM run_events'))eventReads++;return query(sql);}) as typeof query;
  try{
   const first=await viewSnapshot(ctx,service,'origin');expect(eventReads).toBe(0);expect(first.runs).toEqual(full.runs.map(r=>r.id===sidebar.runs[0]!.id?{...r,updatedAt:first.runs[0]!.updatedAt}:r));
   // Mutating a response never leaks into the cached view.
@@ -77,10 +77,10 @@ test('sidebar view never builds superseded settled runs, so a cold cache does no
  configureSnapshotCache({liveTtlMs:2000});
  const sidebar=await viewSnapshot(counting,service,{sessionID:'origin',view:'sidebar'});
  expect(sidebar.runs).toEqual([]);
- // Only the latest run (not superseded) is built: one agent, one transcript read.
- expect(reads).toBe(1);
- // The full view still returns every run.
+ expect(reads).toBe(0);
+ // The full view still returns every run and reads its transcripts.
  expect((await viewSnapshot(counting,service,'origin')).runs).toHaveLength(6);
+ expect(reads).toBe(6);
 }),20000);
 
 test('settled views whose child sessions are unreadable are still reused, but only briefly',()=>fixture(async(store,service,ctx)=>{

@@ -496,7 +496,7 @@ if (process.env.ULTRACODE_SIDEBAR_PERF === "1") for (const expanded of [false, t
  context = {
   theme: { text: { base: "#aaaaaa", muted: "#aaaaaa" } },
   storage: { memory: () => [snapshot, (fn: any) => { storeWrites++; update(produce(fn)) }], store: () => [stored, async (fn: any) => setStored(produce(fn))] },
-  client: { rpc: (definition: any) => definition.id === "ultracode.roadmaps" ? { list: async () => roadmapSnapshot } : { snapshot: ({ sessionID }: any) => new Promise(resolve => pending.push({ sessionID, resolve })) } },
+  client: { rpc: (definition: any) => definition.id === "ultracode.roadmaps" ? { list: async () => roadmapSnapshot } : { snapshot: ({ sessionID, view }: any) => view === "full" ? Promise.resolve({ runs: snapshot.runs }) : new Promise(resolve => pending.push({ sessionID, resolve })) } },
   ui: { slot: (value: any) => { slot = value.render; return () => {} }, router: { current: () => ({ type: "session", sessionID: session() }) }, toast: { show: () => {} }, dialog: { select: async () => undefined } },
   keymap: { layer: (value: any) => { commands.push(...value().commands) } }, data: { location: { default: () => ({}) }, listen: () => () => {} },
  }
@@ -569,14 +569,14 @@ if (process.env.ULTRACODE_SIDEBAR_PERF === "1") test("frontend phase derivation 
 
 test("incomplete picker and details expose safe stop without active polling", async () => {
   const run = { id: "partial", title: "Workflow", state: "awaiting_approval", displayState: "incomplete", displayReason: "Launch was not authorized; no workflow execution started.", createdAt: 1000, updatedAt: 2000, phases: [], agents: [] }
-  const snapshot = { runs: [run] }, timers: number[] = [], commands: any[] = []
+  const snapshot = { runs: [run] }, timers: number[] = [], commands: any[] = [], views: string[] = []
   let slot: any, selected: any, detail: any
   const original = globalThis.setTimeout
   globalThis.setTimeout = ((handler: any, delay: number, ...args: any[]) => { timers.push(delay); return original(handler, delay, ...args) }) as typeof setTimeout
   context = {
     theme: { text: { base: "#aaaaaa", muted: "#aaaaaa" } },
     storage: { memory: () => [snapshot, (fn: any) => fn(snapshot)], store: () => [{ choices: {} }, async () => {}] },
-    client: { rpc: (definition: any) => definition.id === "ultracode.roadmaps" ? { list: async () => ({ enabled: false, roadmaps: [] }) } : { snapshot: async () => snapshot } },
+    client: { rpc: (definition: any) => definition.id === "ultracode.roadmaps" ? { list: async () => ({ enabled: false, roadmaps: [] }) } : { snapshot: async ({ view }: { view: string }) => { views.push(view); return view === "full" ? { runs: [{ ...run, logs: ["Full detail"] }] } : snapshot } } },
     ui: { slot: (value: any) => { slot = value.render; return () => {} }, router: { current: () => ({ type: "session", sessionID: "test" }) }, toast: { show: () => {} }, dialog: { select: async (value: any) => { selected = value }, set: () => {}, clear: () => {}, show: (value: any) => { detail = value } } },
     keymap: { layer: (value: any) => commands.push(...value().commands) }, data: { location: { default: () => ({}) }, listen: () => () => {} },
   }
@@ -592,6 +592,8 @@ test("incomplete picker and details expose safe stop without active polling", as
     selected.actions.find((action: any) => action.title === "Details").onTrigger(run.id)
     details = await testRender(() => detail(), { width: 100, height: 30 }); await details.renderOnce()
     const text = details.captureCharFrame(); expect(text).toContain("Launch incomplete"); expect(text).toContain(run.displayReason); expect(text).toContain("[stop]"); expect(text).not.toContain("Discovering subtasks")
+    expect(text).toContain("Full detail")
+    expect(views).toContain("sidebar"); expect(views.filter(view => view === "full")).toEqual(["full"])
     expect(timers).not.toContain(2000)
   } finally { cleanup(); setup.renderer.destroy(); details?.renderer.destroy(); globalThis.setTimeout = original }
 })
