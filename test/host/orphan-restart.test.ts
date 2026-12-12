@@ -24,23 +24,61 @@ async function until<T>(label: string, check: () => Promise<T | undefined>, time
  throw Error('Orphan restart deadline: ' + label);
 }
 
-for (const crashContinuation of [false, true]) test('real running native tool survives workflow restart without replay'
- + (crashContinuation ? ' and a second crash during continuation' : ''), async () => {
+async function permissionEvents(host: PrivateHost) {
+ const abort = new AbortController();
+ const events: {type: string; data: {sessionID?: string}}[] = [];
+ const response = await host.stream('/api/event', abort.signal);
+ expect(response.ok).toBe(true);
+ const reader = response.body!.getReader();
+ const stream = (async () => {
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+   const {done, value} = await reader.read();
+   if (done) return;
+   buffer += decoder.decode(value, {stream: true}).replaceAll('\r\n', '\n');
+   for (let boundary = buffer.indexOf('\n\n'); boundary >= 0; boundary = buffer.indexOf('\n\n')) {
+    const data = buffer.slice(0, boundary).split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+    buffer = buffer.slice(boundary + 2);
+    if (data) events.push(JSON.parse(data));
+   }
+  }
+ })().catch(error => {if (!abort.signal.aborted) throw error;});
+ const close = async () => {abort.abort(); await stream;};
+ try {await until('native event stream ready', async () => events.find(event => event.type === 'server.connected'));}
+ catch (error) {await close(); throw error;}
+ return {events, close};
+}
+
+const continuationPrompt = 'This session was interrupted by an OpenCode restart';
+const nativeTime = (value: any) => typeof value === 'number' ? value : value?.epochMilliseconds;
+for (const mode of ['crash', 'second crash', 'interrupt'] as const) test(mode === 'interrupt'
+ ? 'real restart continuation runs a fresh tool despite the previous interrupted outcome'
+ : 'real running native tool survives workflow restart without replay' + (mode === 'second crash' ? ' and a second crash during continuation' : ''), async () => {
+ const crashContinuation = mode === 'second crash', interrupted = mode === 'interrupt';
  const provider = mockProvider();
  const plugin = resolve(import.meta.dir, 'orphan-restart-fixture/index.ts');
  const bodies: any[] = [];
- let holdContinuation = false,heldContinuation=false;
+ let holdContinuation = false, heldContinuation = false, issued = false;
  provider.holdWhen(body => {
   bodies.push(structuredClone(body));
+  if (interrupted && !issued && hasPrompt(body, hangingPrompt) && hasPrompt(body, continuationPrompt)) {
+   // The provider would otherwise stop if the original interrupted call is in its context.
+   issued = true;
+   provider.retryTool('continuation_counter', {});
+  }
   const hold=holdContinuation && hasPrompt(body, hangingPrompt)
    && body.messages.some((message: any) => message.role === 'tool');
   if(hold)heldContinuation=true;return hold;
  });
  provider.setResponder(body => hasPrompt(body, hangingPrompt)
-  ? {tool: {name: 'orphan_counter', input: {}}, text: 'writer reconciled interrupted effect'}
+  ? {tool: {name: interrupted && hasPrompt(body, continuationPrompt) ? 'continuation_counter' : 'orphan_counter', input: {}}, text: 'writer reconciled interrupted effect'}
   : {text: 'successful sibling result'});
  let host = await PrivateHost.start({plugin, baseURL: provider.url});
+ let permissions: Awaited<ReturnType<typeof permissionEvents>> | undefined;
+ const observedPermissions: NonNullable<typeof permissions>['events'] = [];
  try {
+  if (interrupted) permissions = await permissionEvents(host);
   const origin = unwrap(await host.request('POST', '/api/session', {
    agent: 'build', model: {providerID: 'control-fixture', id: 'fixture'},
    location: {directory: host.directory}, permissions: [{action: '*', resource: '*', effect: 'allow'}],
@@ -89,10 +127,25 @@ for (const crashContinuation of [false, true]) test('real running native tool su
   const root = host.root;
   const requestsAtCrash = provider.requests;
   expect(bodies.filter(body => hasPrompt(body, siblingPrompt))).toHaveLength(1);
-  // No graceful interrupt: leave the host's real running marker and side effect on disk.
-  await host.crash();
+  if (interrupted) {
+   // Suspend Ultracode first so the live observer cannot settle the workflow on this idle.
+   expect((await host.request('POST', '/api/rpc/ultracode.orphan.fixture/suspend', {input: {}}) as any).output).toEqual({suspended: true});
+   await host.request('POST', '/api/session/' + writer.sessionID + '/interrupt');
+   await until('persisted interrupted summary and idle', async () => {
+    const session = unwrap(await host.request('GET', '/api/session/' + writer.sessionID));
+    const last = (await history(writer.sessionID)).at(-1);
+    return session.outcome === 'interrupted' && Number.isFinite(nativeTime(session.time.idle))
+     && last?.type === 'idle' && last.outcome === 'interrupted' ? session : undefined;
+   });
+   await permissions!.close(); observedPermissions.push(...permissions!.events); permissions = undefined;
+   await host.shutdown();
+  } else {
+   // Leave the host's real running marker and side effect on disk without a native interrupt.
+   await host.crash();
+  }
   holdContinuation = crashContinuation;
   host = await PrivateHost.start({root, plugin, baseURL: provider.url});
+  if (interrupted) permissions = await permissionEvents(host);
   if (crashContinuation) {
    await until('provider is executing the same child restart continuation', async () => {
     const run = await snapshot();
@@ -127,7 +180,6 @@ for (const crashContinuation of [false, true]) test('real running native tool su
    expect(agent.attempts[0].attemptId).toBe(original.attempts[0].attemptId);
    expect(agent.state).toBe('settled');
   }
-  expect(await counter()).toEqual([{sessionID: writer.sessionID}]);
   expect(users(await history(sibling.sessionID))).toEqual(siblingUsers);
   const finalHistory = await history(writer.sessionID);
   const finalUsers = users(finalHistory);
@@ -140,9 +192,10 @@ for (const crashContinuation of [false, true]) test('real running native tool su
   expect(finalTools[0].id).toBe(originalTool.id);
   expect(finalTools[0].state.status).toBe('error');
   expect(JSON.stringify(finalTools[0])).toMatch(/abort|interrupt/i);
+  if (!interrupted) expect(await counter()).toEqual([{sessionID: writer.sessionID}]);
   const continuationBodies = bodies.filter(body => hasPrompt(body, hangingPrompt)
    && body.messages.some((message: any) => message.role === 'tool'));
-  expect(continuationBodies).toHaveLength(crashContinuation ? 2 : 1);
+  expect(continuationBodies).toHaveLength(crashContinuation || interrupted ? 2 : 1);
   expect(JSON.stringify(continuationBodies[0].messages.filter((message: any) => message.role === 'tool')))
    .toMatch(/abort|interrupt/i);
   const children = unwrap(await host.request('GET', '/api/session')).filter(isUnit);
@@ -154,8 +207,35 @@ for (const crashContinuation of [false, true]) test('real running native tool su
   expect(continuations.length).toBeGreaterThanOrEqual(1);
   expect(continuations.length).toBeLessThanOrEqual(crashContinuation ? 2 : 1);
   expect(continuations.every((event: any) => JSON.parse(event.payload).attemptId === originalAttempt)).toBe(true);
+  if (interrupted) {
+   expect(inspected.events.filter((event: any) => event.type === 'ShutdownSuspended')).toHaveLength(1);
+   expect(inspected.events.filter((event: any) => event.type === 'AutoResumed')).toHaveLength(1);
+   const journaled = JSON.parse(continuations[0].payload);
+   expect(finalUsers[1].id).toBe(journaled.id);
+   expect(issued).toBe(true);
+   const dispatch = JSON.parse(await readFile(join(root, 'orphan-counter.log.dispatch'), 'utf8'));
+   expect(dispatch.sessionID).toBe(writer.sessionID);
+   expect(users(dispatch.transcript).map(message => message.id)).toEqual(finalUsers.map(message => message.id));
+   const priorIdle = dispatch.transcript.filter((message: any) => message.type === 'idle').at(-1);
+   const current = dispatch.transcript.filter((message: any) => message.type === 'assistant').at(-1);
+   expect(priorIdle.outcome).toBe('interrupted');
+   expect(dispatch.execution.outcome).toBe('interrupted');
+   expect(dispatch.messageID).toBe(current.id);
+   expect(current.time.completed).toBeUndefined();
+   expect(dispatch.transcript.indexOf(priorIdle)).toBeLessThan(dispatch.transcript.indexOf(users(dispatch.transcript)[1]));
+   expect(nativeTime(priorIdle.time.created)).toBeLessThanOrEqual(nativeTime(dispatch.execution.time.idle));
+   expect(nativeTime(dispatch.execution.time.idle)).toBeLessThan(nativeTime(dispatch.execution.time.busy));
+   expect(nativeTime(dispatch.execution.time.busy)).toBeLessThanOrEqual(nativeTime(current.time.created));
+   const newTools = tools(finalHistory).filter(tool => tool.name === 'continuation_counter');
+   expect(newTools).toHaveLength(1);
+   expect(newTools[0].state.status, JSON.stringify(newTools[0])).toBe('completed');
+   expect(await counter()).toEqual([{sessionID: writer.sessionID}, {sessionID: writer.sessionID, continuation: true}]);
+   expect(unwrap(await host.request('GET', '/api/session/' + writer.sessionID + '/permission'))).toEqual([]);
+   expect([...observedPermissions, ...permissions!.events].filter(event => event.data?.sessionID === writer.sessionID
+    && ['permission.asked', 'permission.replied'].includes(event.type))).toEqual([]);
+  }
   expect(bodies.filter(body => hasPrompt(body, siblingPrompt))).toHaveLength(1);
-  console.info('real orphan restart evidence', JSON.stringify({crashes: crashContinuation ? 2 : 1,
+  console.info('real orphan restart evidence', JSON.stringify({restarts: crashContinuation ? 2 : 1, interrupted,
    run: final.id, child: writer.sessionID, attempt: originalAttempt, counter: (await counter()).length,
    siblingRequests: 1, continuationRequests: continuationBodies.length, users: finalUsers.length}));
  } catch (error) {
@@ -168,5 +248,5 @@ for (const crashContinuation of [false, true]) test('real running native tool su
    console.error('orphan restart failure evidence', JSON.stringify({providerRequests: provider.requests, histories}).slice(-24000));
   } catch { /* Preserve the original failure if the disposable host is no longer available. */ }
   throw error;
- } finally { await host.close(); provider.close(); }
+ } finally { try {await permissions?.close();} finally {try {await host.close();} finally {provider.close();}} }
 }, 90_000);
