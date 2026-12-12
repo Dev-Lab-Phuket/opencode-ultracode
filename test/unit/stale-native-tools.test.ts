@@ -124,3 +124,85 @@ test('attempt loop recovers after initial native wait stays pending then resolve
 test('concurrent recovery callers and read-only refresh share one same-session admission',async()=>{const f=restarting();const states=await Promise.all([f.adapter.inspect(f.p,true),f.adapter.inspect(f.p,true)]);await Promise.all([f.adapter.resumeInterruptedTools(f.p,states[0]),f.adapter.resumeInterruptedTools(f.p,states[1]),f.adapter.inspect(f.p,true)]);expect(f.entries).toHaveLength(1);expect(f.deliveries.map(d=>d.resume)).toEqual([false,true]);expect(f.probes()).toBe(0);});
 test('proven continuation progress ends durable recovery timing but fresh adapter still recovers interrupted turn',async()=>{const f=restarting();await f.adapter.reconcile(f.p);f.messages[1].content[0].state.status='error';const stream={id:'long stream',type:'assistant',time:{created:12},content:[{type:'text',text:'first'}]};f.messages.push(stream);delete (f.session as any).outcome;let writes=0;f.adapter.config.recoveryObservation=(_p:any,_signature:string,since:number)=>{writes++;return since;};await f.adapter.inspect(f.p);const baseline=writes;for(let i=0;i<10;i++){f.adapter.observations.get('child').since-=2000;stream.content[0]!.text+=' next token';const state=await f.adapter.inspect(f.p);expect(state.value).toBeUndefined();expect(state.stalled).toBe(false);}expect(f.adapter.admitted.has('child')).toBe(true);expect(writes).toBe(baseline);f.adapter.admitted=new Set();f.adapter.continuationProgress=new Map();f.adapter.observations=new Map();await f.adapter.reconcile(f.p);expect(f.entries).toHaveLength(2);expect(f.probes()).toBe(0);});
 test('repair and stable-ID schedule invalidate previous idle proofs before native prompt',async()=>{for(const mode of ['repair','schedule']){const f=restarting(),abort=new AbortController();f.adapter.idleWaits=new Map([['child',{key:'same turn',abort,status:'idle',result:Promise.resolve(true)}]]);const prompt=f.adapter.ctx.session.prompt;f.adapter.ctx.session.prompt=async(request:any)=>{expect(f.adapter.idleWaits.has('child')).toBe(false);expect(abort.signal.aborted).toBe(true);return prompt(request);};await f.adapter[mode](f.p,{id:'next',text:'continue'});expect(f.adapter.idleWaits.size).toBe(0);expect(f.probes()).toBe(0);}});
+
+function toolAuthority(outcome: string|null='interrupted'){
+ const adapter=Object.create(OpenCodeAdapter.prototype) as any;
+ const prepared={sessionId:'child',inputId:'input',attemptId:'attempt',spec:{role:'writer'}},identity={detached:false,workspace:'/fixture'};
+ const origin={id:'origin',location:{directory:'/fixture'}},model={providerID:'local',id:'fixture'};
+ const session:any={id:'child',parentID:origin.id,agent:'ultracode',location:origin.location,metadata:{ultracode:identity},model,...(outcome?{outcome}:{}),time:outcome?{idle:11,busy:13}:{}};
+ const active={...tool(),id:'current',time:{created:14}};
+ const continuation={id:'next',text:'continue'};
+ const messages:any[]=outcome?[user(),tool(),idle(outcome),{...user(continuation.id,continuation.text),time:{created:12}},active]:[user(),active];
+ const binding={prepared,origin,identity,agentID:session.agent,sessionRules:[],layers:[],model};
+ const state={current:true,executable:true,owned:true};
+ Object.assign(adapter,{bindings:new Map([['child',binding]]),revoked:new Set(),config:{origin:origin.id,agentSnapshots:{ultracode:{}},continuations:()=>outcome?[continuation]:[],
+  assertCurrent(p:unknown){if(!state.current||p!==prepared)throw Error('STALE_ATTEMPT');},assertExecutable(){if(!state.executable)throw Error('ATTEMPT_NOT_EXECUTABLE');},ownsSession:()=>state.owned},
+  ctx:{session:{get:async({sessionID}:{sessionID:string})=>structuredClone(sessionID===origin.id?origin:session),context:async()=>structuredClone(messages)}}});
+ return {adapter,session,messages,active,state,call:(messageID=active.id)=>adapter.executableAuthority('child',messageID),binding};
+}
+for(const outcome of ['failed','interrupted','succeeded'])test('tool authority allows a newer unfinished turn after '+outcome,async()=>{
+ const f=toolAuthority(outcome);expect(await f.call()).toBe(f.binding);
+ if(outcome==='interrupted'){
+  for(const [obj,field] of [[f.messages[2].time,'created'],[f.session.time,'idle'],[f.session.time,'busy'],[f.active.time,'created']] as const)obj[field]={epochMilliseconds:obj[field]};
+  expect(await f.call()).toBe(f.binding);
+ }
+});
+
+test('tool authority does not require new timing fields on an ordinary first turn',async()=>{
+ const f=toolAuthority(null);expect(await f.call()).toBe(f.binding);
+});
+
+test('tool authority denies current terminal results and any idle after the authorized input',async()=>{
+ const f=toolAuthority();f.session.time.idle=15;await expect(f.call()).rejects.toThrow('ATTEMPT_TERMINAL');
+ for(const at of [1,2]){
+  const g=toolAuthority(null);g.messages.splice(at,0,idle());
+  await expect(g.call()).rejects.toThrow('EXECUTION_CORRELATION_REQUIRED');
+ }
+});
+
+test('tool authority denies unknown, prior-turn, superseded and completed assistant IDs',async()=>{
+ const noOutcome=()=>{const f=toolAuthority();delete f.session.outcome;return f;};
+ const f=noOutcome();for(const id of ['missing','assistant'])await expect(f.call(id)).rejects.toThrow('EXECUTION_CORRELATION_REQUIRED');
+ const g=noOutcome();g.messages.push({...g.active,id:'new-step'});await expect(g.call()).rejects.toThrow('EXECUTION_CORRELATION_REQUIRED');expect(await g.call('new-step')).toBe(g.binding);
+ const h=noOutcome();Object.assign(h.active.time,{completed:16});await expect(h.call()).rejects.toThrow('EXECUTION_CORRELATION_REQUIRED');
+});
+
+const invalidToolTiming:Record<string,(f:ReturnType<typeof toolAuthority>)=>void>={
+ 'missing busy':f=>{delete f.session.time.busy;},'invalid busy':f=>{f.session.time.busy={epochMilliseconds:'13'};},
+ 'missing idle':f=>{delete f.session.time.idle;},'invalid idle':f=>{f.session.time.idle=Infinity;},
+ 'equal busy and idle':f=>{f.session.time.busy=11;},'busy older than idle':f=>{f.session.time.busy=10;},
+ 'summary idle older than transcript idle':f=>{f.session.time.idle=9;},'assistant older than busy':f=>{f.session.time.busy=15;},
+ 'invalid assistant time':f=>{Object.assign(f.active.time,{created:NaN});},'missing native idle marker':f=>{f.messages.splice(2,1);},
+ 'invalid transcript idle':f=>{f.messages[2].time.created=undefined;},'mismatched outcome':f=>{f.messages[2].outcome='failed';},
+};
+for(const [label,mutate] of Object.entries(invalidToolTiming))test('tool authority denies historical outcome without corroboration: '+label,async()=>{
+ const f=toolAuthority();mutate(f);await expect(f.call()).rejects.toThrow('ATTEMPT_TERMINAL');
+});
+
+test('tool authority requires the exact ordered journaled input IDs',async()=>{
+ for(const kind of ['extra','missing','reordered','wrong']){
+  const f=toolAuthority();delete f.session.outcome;
+  if(kind==='extra')f.messages.splice(4,0,user('extra'));
+  if(kind==='missing')f.messages.splice(3,1);
+  if(kind==='reordered')[f.messages[0],f.messages[3]]=[f.messages[3],f.messages[0]];
+  if(kind==='wrong')f.messages[3].id='unauthorized';
+  await expect(f.call()).rejects.toThrow('EXCLUSIVE_INPUT_REQUIRED');
+ }
+});
+
+test('tool authority re-reads terminal summary and checks local authority after native context',async()=>{
+ for(const [kind,code] of Object.entries({terminal:'ATTEMPT_TERMINAL',revoked:'ATTEMPT_REVOKED',superseded:'STALE_ATTEMPT',paused:'ATTEMPT_NOT_EXECUTABLE',owner:'OWNERSHIP_UNAVAILABLE'})){
+  const f=toolAuthority(null);
+  const session=f.adapter.ctx.session,context=session.context;
+  session.context=async()=>{
+   const transcript=await context();
+   if(kind==='terminal')Object.assign(f.session,{outcome:'succeeded',time:{busy:13,idle:15}});
+   if(kind==='revoked')f.adapter.revoked.add('child');
+   if(kind==='superseded')f.state.current=false;
+   if(kind==='paused')f.state.executable=false;
+   if(kind==='owner')f.state.owned=false;
+   return transcript;
+  };
+  await expect(f.call()).rejects.toThrow(code);
+ }
+});

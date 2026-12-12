@@ -148,13 +148,20 @@ export class OpenCodeAdapter implements DurableAdapter {
  }
  private async executableAuthority(sessionID:string,messageID:string):Promise<Binding|undefined>{
   const b=await this.guard(sessionID);if(!b)return;
+  const transcript=await this.ctx.session.context({sessionID});
   const execution=await this.ctx.session.get({sessionID});this.verify(execution,b);
-  if(execution.outcome)throw new Tool.Error({message:'ATTEMPT_TERMINAL'});
-   const transcript=await this.ctx.session.context({sessionID});const inputs=transcript.filter(m=>m.type==='user');
-   const expected=[b.prepared.inputId,...this.repairs(b.prepared).map(r=>r.id)];
-   if(inputs.length!==expected.length||inputs.some((m,i)=>m.id!==expected[i]))throw new Tool.Error({message:'EXCLUSIVE_INPUT_REQUIRED'});
-   const messageIndex=transcript.findIndex(m=>m.id===messageID&&m.type==='assistant');const inputIndex=transcript.findIndex(m=>m.id===expected.at(-1));
-   if(messageIndex<=inputIndex||inputIndex<0||transcript.slice(inputIndex,messageIndex).some(m=>m.type==='idle'))throw new Tool.Error({message:'EXECUTION_CORRELATION_REQUIRED'});
+  const inputs=transcript.filter(m=>m.type==='user'),expected=[b.prepared.inputId,...this.repairs(b.prepared).map(r=>r.id)];
+  if(inputs.length!==expected.length||inputs.some((m,i)=>m.id!==expected[i]))throw new Tool.Error({message:'EXCLUSIVE_INPUT_REQUIRED'});
+  const types=transcript.map(m=>m.type),inputIndex=types.lastIndexOf('user'),idleIndex=types.lastIndexOf('idle'),assistantIndex=types.lastIndexOf('assistant');
+  if(idleIndex>=inputIndex)throw new Tool.Error({message:execution.outcome?'ATTEMPT_TERMINAL':'EXECUTION_CORRELATION_REQUIRED'});
+  const assistant=transcript[assistantIndex];
+  if(assistant?.type!=='assistant'||assistant.id!==messageID||assistant.time.completed!==undefined||assistantIndex<=inputIndex)throw new Tool.Error({message:'EXECUTION_CORRELATION_REQUIRED'});
+  // A new native execution advances busy without clearing the previous idle/outcome.
+  if(execution.outcome){
+   const idle=transcript[idleIndex],transcriptIdle=idle?.type==='idle'?this.nativeTime(idle.time.created):undefined;
+   const sessionIdle=this.nativeTime(execution.time.idle),busy=this.nativeTime((execution.time as {busy?:unknown}).busy),created=this.nativeTime(assistant.time.created);
+   if(idle?.type!=='idle'||idle.outcome!==execution.outcome||transcriptIdle===undefined||sessionIdle===undefined||busy===undefined||created===undefined||!(transcriptIdle<=sessionIdle&&sessionIdle<busy&&busy<=created))throw new Tool.Error({message:'ATTEMPT_TERMINAL'});
+  }
   // Recheck synchronous authority after the native reads: no await follows these checks.
   this.localAuthority(b,sessionID);
   return b;
