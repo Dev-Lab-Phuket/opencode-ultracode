@@ -275,7 +275,7 @@ export class OpenCodeAdapter implements DurableAdapter {
   const waiting=nativeWait||(recoveryTools?inactive===false:(state.unresolvedTools&&!state.staleTools)||(!state.idleCurrent&&state.runningTools));
   if(waiting&&!recoveryTools)observation.since=now;
   const unchangedMs=Math.min(now-observation.since,86400000),expired=!state.value&&!waiting&&unchangedMs>=(p.spec.stallMs??this.config.stallMs??600000);
-  const uncertainTools=state.reconnectBlocked||state.staleTools||recoveryTools||(this.config.autoResume===true&&(this.config.restartContinuation?.(p).length??0)>0&&state.activity.length>0);
+  const uncertainTools=state.reconnectBlocked||state.silentReconnect||state.staleTools||recoveryTools||(this.config.autoResume===true&&(this.config.restartContinuation?.(p).length??0)>0&&state.activity.length>0);
   return {...state,inactive,value:expired&&uncertainTools?this.toolOutcomeUnknown(state.usage):state.value,stalled:expired&&!uncertainTools,...(!state.value&&unchangedMs>=30000?{diagnostic:{code:'SETTLEMENT_NO_PROGRESS',polls:observation.polls,unchangedMs,suspended:this.suspended,outcome:state.session.outcome??null}}:{})};
  }
  private async inspectNative(p:Prepared,readOnly=false){
@@ -293,7 +293,7 @@ export class OpenCodeAdapter implements DurableAdapter {
   const repairs=this.repairs(p);const expected=[{id:p.inputId,text:agentPrompt(p,this.config.prompts?.[p.spec.role]??this.config.prompts?.writer)},...repairs];
   if(!input||input.type!=='user'||users.length>expected.length||users.some((m,i)=>m.id!==expected[i]?.id||(m.type==='user'&&fingerprint(m.text)!==fingerprint(expected[i]!.text)&&!(i===0&&fingerprint(m.text)===fingerprint(p.spec.prompt)))))throw Error('INPUT_CORRELATION_UNKNOWN');
   const permissions=await this.ctx.permission.list({sessionID:p.sessionId});
-  const types=messages.map(m=>m.type),latestUser=types.lastIndexOf('user'),latestIdle=types.lastIndexOf('idle');
+  const types=messages.map(m=>m.type),latestUser=types.lastIndexOf('user'),latestIdle=types.lastIndexOf('idle'),latestAssistant=types.lastIndexOf('assistant');
   // Inputs steered into a busy loop belong to the same turn; only a preceding idle separates history.
   const restartInput=latestUser>0&&(this.config.restartContinuation?.(p).some(entry=>entry.id===messages[latestUser]?.id)??false);
   const turnStart=restartInput?latestUser-1:latestUser>0?types.lastIndexOf('idle',latestUser-1):-1;
@@ -308,7 +308,7 @@ export class OpenCodeAdapter implements DurableAdapter {
   // An old idle/outcome cannot retire a newer input or assistant step.
   const idleTime=idle?.type==='idle'?this.nativeTime(idle.time.created):undefined,sessionIdle=this.nativeTime(session.time.idle),inputTime=this.nativeTime(messages[latestUser]?.time.created);
   const activityTimes=assistants.flatMap(m=>[m.time.created,m.time.completed,...m.content.flatMap(c=>c.type==='tool'?[c.time.created,c.time.ran,c.time.completed]:[])]).map(t=>this.nativeTime(t));
-  const terminalCurrent=latestIdle>latestUser&&latestIdle>types.lastIndexOf('assistant')&&!!session.outcome&&idle?.type==='idle'&&terminalConsistent(session.outcome,idle.outcome,false,0);
+  const terminalCurrent=latestIdle>latestUser&&latestIdle>latestAssistant&&!!session.outcome&&idle?.type==='idle'&&terminalConsistent(session.outcome,idle.outcome,false,0);
   // Exact host timestamps are required only to retire unfinished tools, not normal completed turns.
   const idleCurrent=terminalCurrent&&idleTime!==undefined&&sessionIdle===idleTime&&inputTime!==undefined&&inputTime<=idleTime&&activityTimes.every(t=>t===undefined||t<=idleTime);
   // Keep transcript-wide unfinished protection except for a proven later completed terminal turn.
@@ -326,7 +326,10 @@ export class OpenCodeAdapter implements DurableAdapter {
   // Historical unresolved effects require native idle proof before a restart-only continuation.
   if(unresolvedTools)return {progress,retry,session,permissions,activity,usage,idleCurrent,unresolvedTools,staleTools,interruptedTurn,runningTools,value:undefined};
   if(users.length<expected.length&&!permissions.length&&!retry&&!runningTools&&!this.revoked.has(p.sessionId)&&!readOnly&&this.dispatchAllowed(p)){await this.repair(p,expected[users.length]!);return {progress,retry,session,permissions,activity,usage,runningTools,value:undefined};}
-  if(!terminalCurrent||unfinished||permissions.length||users.length<expected.length)return {progress,retry,session,permissions,activity,usage,idleCurrent,unresolvedTools,staleTools,interruptedTurn,runningTools,continuationProgress,value:undefined};
+  // A silent restart input does not clear the preceding turn's refusal.
+  const previousUser=restartInput?types.lastIndexOf('user',latestUser-1):-1,previousFinal=messages[latestAssistant];
+  const silentReconnect=restartInput&&latestIdle>Math.max(previousUser,latestAssistant)&&latestIdle<latestUser&&idle?.type==='idle'&&idle.outcome==='failed'&&reconnectRefusal(idle.error??(latestAssistant>previousUser&&previousFinal?.type==='assistant'?previousFinal.error:undefined));
+  if(!terminalCurrent||unfinished||permissions.length||users.length<expected.length)return {progress,retry,session,permissions,activity,usage,idleCurrent,unresolvedTools,staleTools,interruptedTurn,runningTools,continuationProgress,silentReconnect,value:undefined};
   let value:Outcome;let rawOutput="";
   const limit=classifyLimit(settledProviderError(undefined,messages.slice(latestUser+1)),b.model.providerID,b.model.id,this.config.limitWaitCount?.()??0);
   if(session.outcome!=='succeeded'||limit){value={ok:false,error:{code:limit?'PROVIDER_LIMIT':'NATIVE_'+session.outcome!.toUpperCase(),message:this.interruptionReasons.get(p.sessionId)??limit?.message??nativeFailureReason(session,messages),...(limit?{limit}:{}),retryable:false,outcomeCertainty:'known_terminal'},usage};}

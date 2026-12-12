@@ -62,6 +62,7 @@ test('one deferred host stream refreshes both tabs without transcript calls; ful
    yield emit('session.step.started',{started:10});yield emit('session.usage.updated',{tokens,cost:0});
    yield emit('session.retry.scheduled',{at:Date.now()+120000,attempt:2,error:{message:'Retrying'}});
    for(let i=0;i<25;i++)yield emit('session.tool.input.started',{id:'tool-'+i,name:'read'});
+   yield emit('session.tool.progress',{id:'tool-0'});
    yield emit('session.tool.progress',{id:'tool-24',metadata:{title:'Live title',input:'private'}});
   }
   applied();if(!signal.aborted)await new Promise<void>(r=>signal.addEventListener('abort',()=>r(),{once:true}));
@@ -74,13 +75,26 @@ test('one deferred host stream refreshes both tabs without transcript calls; ful
   await started;expect(subscription).toEqual({signal:abort.signal});expect((await viewSnapshot(ctx,service,tabB,other.signal)).runs[0]?.agents[11]?.current).toBeNull();expect(reads).toHaveLength(0);
   publish();await updated;
   for(const [request,agent] of [[input,0],[tabB,11]] as const){const refreshed=(await viewSnapshot(ctx,service,request)).runs[0]!.agents[agent]!;
-   expect(refreshed).toMatchObject({current:'Live title',startedAt:10,usage:{inputTokens:4,outputTokens:2,cost:0},providerRetry:{attempt:2,reason:'Retrying'}});expect(refreshed.attempts.at(-1)?.tools).toHaveLength(20);
+   expect(refreshed).toMatchObject({current:'Live title',startedAt:10,usage:{inputTokens:4,outputTokens:2,cost:0},providerRetry:{attempt:2,reason:'Retrying'}});expect(refreshed.attempts.at(-1)?.tools).toHaveLength(20);expect(refreshed.attempts.at(-1)?.toolsTotal).toBe(25);
   }
   expect(streams).toBe(1);expect(reads).toHaveLength(0);
   expect((await viewSnapshot({...ctx,options:{sidebarLiveInspection:false}},service,input)).runs[0]?.agents[0]?.current).toBe('Stored title');
   const full=(await viewSnapshot(ctx,service,{...input,view:'full'})).runs[0]!;
   expect(reads).toHaveLength(24);expect(peak).toBeLessThanOrEqual(8);expect(full.agents[11]!.attempts[0]?.tools[0]?.title).toBe('Native title');expect(full.agents[11]?.endedAt).toBe(20);
  }finally{publish();abort.abort();other.abort();}
+}));
+
+test('a sidebar poll resubscribes after the host inspection stream rejects without aborting',()=>fixture(1,1,async(_store,service)=>{
+ const abort=new AbortController();let streams=0;
+ const ctx={event:{async *subscribe(){if(++streams===1)throw Error('stream rejected');
+  yield {type:'session.tool.progress',created:Date.now(),data:{sessionID:'child-0-0',id:'tool',name:'read',metadata:{title:'After reconnect'}}};
+ }},session:{get:async()=>({title:'Lead'})}} as unknown as Context;
+ const poll=()=>viewSnapshot(ctx,service,{sessionID:'origin',view:'sidebar'},abort.signal);
+ try{
+  await poll();await Bun.sleep(0);expect(streams).toBe(1);expect(abort.signal.aborted).toBe(false);
+  await poll();await Bun.sleep(0);expect(streams).toBe(2);
+  expect((await poll()).runs[0]?.agents[0]?.current).toBe('After reconnect');
+ }finally{abort.abort();}
 }));
 
 test('slow view RPC timing warns for success and failure without logging request data',async()=>{

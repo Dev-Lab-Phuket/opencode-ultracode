@@ -37,7 +37,7 @@ const SETTLED_VIEWS_MAX=5000;
 const liveViews=new Map<string,{at:number;agent:Record<string,unknown>;ok:boolean|undefined}>();
 type ProviderRetry={at:number;attempt:number;reason:string};
 type OutcomeSummary={ok:boolean;usage?:ReturnType<typeof nativeUsage>;error?:{code:string;message:string;output?:string}};
-type LiveInspection={at:number;startedAt?:number;endedAt?:number;usage?:OutcomeSummary['usage'];providerRetry?:ProviderRetry|null;tools:Map<string,ToolSummary>};
+type LiveInspection={at:number;startedAt?:number;endedAt?:number;usage?:OutcomeSummary['usage'];providerRetry?:ProviderRetry|null;tools:Map<string,ToolSummary>;seenToolIds:Set<string>};
 const attemptViews=new Map<string,{tools:ToolSummary[];usage:unknown}>();
 const sidebarViews=new Map<string,LiveInspection>();
 const toolEventStates=new Map([['session.tool.input.started','pending'],['session.tool.called','running'],['session.tool.progress','running'],['session.tool.success','completed'],['session.tool.failed','error']]);
@@ -45,26 +45,27 @@ const inspectionEvents=['session.step.started','session.execution.succeeded','se
 function observeInspection(store:Store,prefix:string,event:{type:string;created:number;data:unknown}){
  const data=event.data as {sessionID?:string;id?:string;assistantMessageID?:string;name?:string;metadata?:Record<string,unknown>;started?:number;tokens?:{input:number;output:number};cost?:number;attempt?:number;at?:number;error?:{message?:string}};
  if(!data.sessionID||!store.db.query('SELECT 1 FROM owned_sessions WHERE session_id=?').get(data.sessionID))return;
- const key=prefix+data.sessionID,live=sidebarViews.get(key)??{at:event.created,tools:new Map<string,ToolSummary>()};
+ const key=prefix+data.sessionID,live=sidebarViews.get(key)??{at:event.created,tools:new Map<string,ToolSummary>(),seenToolIds:new Set<string>()};
  if(event.type==='session.step.started'){live.startedAt??=data.started??event.created;delete live.endedAt;live.providerRetry=null;}
  else if(event.type.startsWith('session.execution.')){live.endedAt=event.created;live.providerRetry=null;}
  else if(event.type==='session.usage.updated')live.usage=nativeUsage([data]);
  else if(event.type==='session.retry.scheduled'&&typeof data.at==='number')live.providerRetry={at:data.at,attempt:data.attempt??0,reason:String(data.error?.message??'provider retry').slice(0,200)};
  else if(data.id){const id=(data.assistantMessageID??'')+':'+data.id,prior=live.tools.get(id),title=short(data.metadata?.title)??prior?.title;
+  live.seenToolIds.add(id);
   if(!prior&&live.tools.size>=20)live.tools.delete(live.tools.keys().next().value!);
   live.tools.set(id,{tool:short(data.name)??prior?.tool??'Unknown',state:toolEventStates.get(event.type)!,...(title?{title}:{})});}
  live.at=Math.max(live.at,event.created);remember(sidebarViews,key,live);
 }
-// One background stream per project owner; each update retains at most 20 tools.
+// One background stream per project owner; each live inspection retains at most 20 tool summaries.
 const inspectionStreams=new WeakSet<Store>();
 function watchSidebarInspection(ctx:Context,store:Store,signal:AbortSignal){
  if(!ctx.event?.subscribe||signal.aborted||inspectionStreams.has(store))return;
- inspectionStreams.add(store);signal.addEventListener('abort',()=>inspectionStreams.delete(store),{once:true});
+ inspectionStreams.add(store);
  void (async()=>{await Bun.sleep(0);if(signal.aborted)return;const prefix=store.root+':'+store.assertOwner().token+':sidebar:';let processed=0;for await(const event of ctx.event.subscribe({signal})){
   if(signal.aborted||store.retired)return;
   if('created' in event&&inspectionEvents.includes(event.type))observeInspection(store,prefix,event);
   if(++processed%64===0)await Bun.sleep(0);
- }})().catch(()=>{/* Stored inspections remain available if the host stream closes. */});
+ }})().catch(()=>{/* Stored inspections remain available if the host stream closes. */}).finally(()=>inspectionStreams.delete(store));
 }
 function toolTitle(tools:ToolSummary[]){let completed:string|null=null;for(let i=tools.length-1;i>=0;i--){const {state,title}=tools[i]!;if(!title)continue;if(state==='running')return title;if(state==='completed')completed??=title;}return completed;}
 async function mapBatches<T,V>(values:T[],width:number,fn:(value:T)=>Promise<V>){const result:V[]=[];for(let i=0;i<values.length;i+=width)result.push(...await Promise.all(values.slice(i,i+width).map(fn)));return result;}
@@ -177,6 +178,7 @@ async function viewSnapshotDetails(ctx:Context,service:ControlService,input:stri
      const live=liveSidebar&&isCurrent?sidebarViews.get(livePrefix+attempt.session_id):undefined;
      const retry=observed?.providerRetry;if(isCurrent&&retry)providerRetry={...retry,at:Date.parse(retry.at)};
      if(live){startedAt=live.startedAt??null;endedAt=live.endedAt??null;if(running.has(call.state)&&live.at>=(Date.parse(observed?.observedAt??'')||0)){
+       toolsTotal=Math.max(toolsTotal,live.seenToolIds.size);
       if(live.tools.size)tools=[...live.tools.values()].map(t=>({...t}));usage=live.usage?{...live.usage}:usage;if(live.providerRetry!==undefined)providerRetry=live.providerRetry&&{...live.providerRetry};}}
      toolsTotal=Math.max(toolsTotal,tools.length);
     }else if(memo){tools=memo.tools;usage=memo.usage as typeof usage;toolsTotal=tools.length;}
