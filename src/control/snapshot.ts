@@ -37,6 +37,7 @@ const SETTLED_VIEWS_MAX=5000;
 const liveViews=new Map<string,{at:number;agent:Record<string,unknown>;ok:boolean|undefined}>();
 type ProviderRetry={at:number;attempt:number;reason:string};
 type OutcomeSummary={ok:boolean;usage?:ReturnType<typeof nativeUsage>;error?:{code:string;message:string;output?:string}};
+const outcomeViews=new Map<string,Promise<OutcomeSummary>>();
 type LiveInspection={at:number;startedAt?:number;endedAt?:number;usage?:OutcomeSummary['usage'];providerRetry?:ProviderRetry|null;tools:Map<string,ToolSummary>;toolsTotal:number};
 const attemptViews=new Map<string,{tools:ToolSummary[];usage:unknown}>();
 const sidebarViews=new Map<string,LiveInspection>();
@@ -75,14 +76,18 @@ let completionBytesMax=COMPLETION_BYTES_MAX;
 type Completion={result:unknown;resultText:string;bytes:number};
 let completions=new WeakMap<Store,{entries:Map<string,Completion>;bytes:number;generation:number}>();
 /** Test seam: reset completion reuse and override cache bounds or the live reuse window. */
-export function configureSnapshotCache(options:{liveTtlMs?:number;completionBytesMax?:number}){terminalViews.clear();if(options.liveTtlMs!==undefined)liveTtlMs=options.liveTtlMs;if(options.completionBytesMax!==undefined)completionBytesMax=options.completionBytesMax;liveViews.clear();attemptViews.clear();completions=new WeakMap();}
+export function configureSnapshotCache(options:{liveTtlMs?:number;completionBytesMax?:number}){terminalViews.clear();if(options.liveTtlMs!==undefined)liveTtlMs=options.liveTtlMs;if(options.completionBytesMax!==undefined)completionBytesMax=options.completionBytesMax;liveViews.clear();attemptViews.clear();outcomeViews.clear();completions=new WeakMap();}
+async function checkArtifactFile(store:Store,ref:BlobRef){
+ try{const info=await lstat(join(store.root,'artifacts',ref.hash));if(info.isFile()&&info.size===ref.bytes)return;}catch{}
+ throw Error('HISTORY_CORRUPT');
+}
 async function completionView(store:Store,ref:BlobRef){
  let cache=completions.get(store);if(!cache||cache.generation!==store.retentionGeneration){cache={entries:new Map(),bytes:0,generation:store.retentionGeneration};completions.set(store,cache);}
  const key=ref.hash+':'+ref.bytes;let value=cache.entries.get(key);
  if(value){
   // Artifacts are immutable and retained by pruning. Still reject removal, replacement by a
   // symlink or changed size rather than masking unavailable history with a cached payload.
-  try{const info=await lstat(join(store.root,'artifacts',ref.hash));if(!info.isFile()||info.size!==ref.bytes)throw Error('size');}catch{if(cache.entries.get(key)===value){cache.entries.delete(key);cache.bytes-=value.bytes;}throw Error('HISTORY_CORRUPT');}
+  try{await checkArtifactFile(store,ref);}catch(error){if(cache.entries.get(key)===value){cache.entries.delete(key);cache.bytes-=value.bytes;}throw error;}
   if(cache.entries.get(key)===value){cache.entries.delete(key);cache.entries.set(key,value);}
  }else{
   const result=await store.readArtifact(ref),resultText=JSON.stringify(result,null,2);
@@ -95,6 +100,18 @@ async function completionView(store:Store,ref:BlobRef){
  return {result:structuredClone(value.result),resultText:value.resultText};
 }
 const remember=<V>(map:Map<string,V>,key:string,value:V)=>{map.delete(key);if(map.size>=SETTLED_VIEWS_MAX)map.delete(map.keys().next().value!);map.set(key,value);};
+async function outcomeView(store:Store,projectKey:string,ref:BlobRef){
+ const key=projectKey+':'+ref.hash+':'+ref.bytes,hit=outcomeViews.get(key);
+ if(hit)try{await checkArtifactFile(store,ref);return await hit;}catch(error){if(outcomeViews.get(key)===hit)outcomeViews.delete(key);throw error;}
+ // Share in-flight reads, but retain only the fields snapshots display (including clipped full-view diagnostics).
+ const forget=()=>{if(outcomeViews.get(key)===entry)outcomeViews.delete(key);};
+ const entry=store.readArtifact(ref).then(raw=>{
+  const {ok,usage,error}=raw as OutcomeSummary;
+  if((error?.code?.length??0)+(error?.message?.length??0)>4096)forget();
+  return {ok,usage,...(!ok&&error?{error:{code:error.code,message:error.message,output:error.output?.slice(0,16384)}}:{})};
+ }).catch(error=>{forget();throw error;});
+ remember(outcomeViews,key,entry);return entry;
+}
 const branches=new Map<string,{at:number;value:string|null}>();
 // Reuse stamped journal events and settled full views; cap retained event memory across runs.
 // A full view with unreadable child sessions is reused only for INCOMPLETE_VIEW_MS.
@@ -106,7 +123,7 @@ async function currentBranch(workspace:string){const hit=branches.get(workspace)
 function previousAttempts(service:ControlService,physicalId:string){const current=service.store.db.query('SELECT run_id,revision FROM proposal_revisions WHERE proposal_id=?').get(physicalId) as {run_id:string;revision:number}|null;if(!current)return [];return (service.store.db.query('SELECT proposal_id FROM proposal_revisions WHERE run_id=? AND revision<? ORDER BY revision').all(current.run_id,current.revision) as {proposal_id:string}[]).map(r=>r.proposal_id);}
 const invalidationRegistered=new WeakSet<Store>();
 export async function viewSnapshot(ctx:Context,service:ControlService,input:string|SnapshotInput,inspectionSignal?:AbortSignal){
- const store=service.store;if(!invalidationRegistered.has(store)){invalidationRegistered.add(store);store.retentionInvalidators.add(()=>{completions.delete(store);for(const cache of [settledViews,liveViews,attemptViews,sidebarViews])for(const key of cache.keys())if(key.startsWith(store.root+':'))cache.delete(key);for(const key of terminalViews.keys())if(key.startsWith(store.root+':'))terminalViews.delete(key);});}
+ const store=service.store;if(!invalidationRegistered.has(store)){invalidationRegistered.add(store);store.retentionInvalidators.add(()=>{completions.delete(store);for(const cache of [settledViews,liveViews,attemptViews,sidebarViews,outcomeViews])for(const key of cache.keys())if(key.startsWith(store.root+':'))cache.delete(key);for(const key of terminalViews.keys())if(key.startsWith(store.root+':'))terminalViews.delete(key);});}
  const result=await store.withRetentionRead(()=>viewSnapshotDetails(ctx,service,input));
  if(inspectionSignal&&typeof input!=='string'&&input.view==='sidebar'&&ctx.options?.sidebarLiveInspection!==false)watchSidebarInspection(ctx,store,inspectionSignal);
  return result;
@@ -189,14 +206,14 @@ async function viewSnapshotDetails(ctx:Context,service:ControlService,input:stri
      tools=snapshotTools(assistants.flatMap(m=>m.content.filter(c=>c.type==='tool')));toolsTotal=tools.length;usage=nativeUsage(assistants)??usage;if(!isCurrent)remember(attemptViews,attemptKey,{tools,usage});
     }catch{complete=false;}
     if(isCurrent)current=toolTitle(tools);
-    let error:OutcomeSummary['error'];const ref=!sidebar&&attempt.blob?{blob:attempt.blob,bytes:attempt.bytes!}:isCurrent&&call.blob?{blob:call.blob,bytes:call.bytes!}:null;
-    if(ref)try{const result=await service.store.readArtifact({hash:ref.blob,bytes:ref.bytes}) as OutcomeSummary;if(isCurrent&&call.blob===ref.blob)outcomes.set('agent-'+call.ordinal,result.ok);if(sidebar)usage??=result.usage??null;if(!result.ok&&result.error)error={code:result.error.code,message:result.error.message,...(!sidebar&&result.error.output!==undefined?{output:result.error.output.slice(0,16384)}:{})};}catch{}
+    let error:OutcomeSummary['error'];const ref=!sidebar&&attempt.blob?{hash:attempt.blob,bytes:attempt.bytes!}:isCurrent&&call.blob?{hash:call.blob,bytes:call.bytes!}:null;
+    if(ref)try{const settled=isCurrent&&call.blob===ref.hash,result=settled?await outcomeView(service.store,projectKey,ref):await service.store.readArtifact(ref) as OutcomeSummary;if(settled)outcomes.set('agent-'+call.ordinal,result.ok);if(sidebar)usage??=result.usage?{...result.usage}:null;if(!result.ok&&result.error)error={code:result.error.code,message:result.error.message,...(!sidebar&&result.error.output!==undefined?{output:result.error.output.slice(0,16384)}:{})};}catch{}
     attempts.push({attemptId:attempt.id,sessionID:attempt.session_id,state:attempt.state,tools:tools.slice(-20),toolsTotal:expiredAt===null?toolsTotal:0,usage,...(expiredAt!==null?{detailsExpiredAt:expiredAt}:{}),...(error?{error}:{})});
    }
    const currentAttempt=attempts.find(a=>a.attemptId===call.attempt_id);
    resolvedModel??=latest?.model??null;
    if(!resolvedModel){const selected=spec.model??models()[spec.role];if(typeof selected==='string'&&selected.includes('/')){const slash=selected.indexOf('/');resolvedModel={providerID:selected.slice(0,slash),id:selected.slice(slash+1)};}}
-   const state=call.state;if(call.blob&&!outcomes.has('agent-'+call.ordinal)){try{const result=await service.store.readArtifact({hash:call.blob,bytes:call.bytes!}) as OutcomeSummary;outcomes.set('agent-'+call.ordinal,result.ok);}catch{}}
+   const state=call.state;if(call.blob&&!outcomes.has('agent-'+call.ordinal)){try{const result=await outcomeView(service.store,projectKey,{hash:call.blob,bytes:call.bytes!});outcomes.set('agent-'+call.ordinal,result.ok);}catch{}}
    const earlier=sidebar?[]:await priorFailures(call);
    const retries=earlier.length+records.filter(a=>a.state==='stalled').length;
    if(retries)spec.label+=' (retry '+retries+')';

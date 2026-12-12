@@ -33,7 +33,8 @@ test('cold sidebar snapshots over many live attempts use stored inspections and 
  const messages=Array.from({length:8},(_,i)=>'log '+i);
  const artifact=await store.artifact('run',{ok:false,error:{code:'FIXTURE',message:'Failed',output:'rejected output'},usage:{inputTokens:31},output:'x'.repeat(100000)});
  store.transaction(()=>{for(const message of messages)store.event('run','LogRecorded',{message});store.db.query("UPDATE host_calls SET state='settled',blob=?,bytes=? WHERE run_id='run' AND ordinal=49").run(artifact.hash,artifact.bytes);store.db.query("INSERT INTO completion_deliveries VALUES('delivery','run','accepted',?,?)").run(artifact.hash,artifact.bytes);});
- let transcriptReads=0,eventReads=0;const sessions:string[]=[],query=store.db.query.bind(store.db);
+ let transcriptReads=0,eventReads=0,artifactReads=0;const sessions:string[]=[],query=store.db.query.bind(store.db),readArtifact=store.readArtifact.bind(store);
+ store.readArtifact=ref=>{artifactReads++;return readArtifact(ref);};
  store.db.query=((sql:string)=>{if(sql.startsWith('SELECT type,payload FROM (SELECT type,payload,seq FROM run_events'))eventReads++;return query(sql);}) as typeof store.db.query;
  const ctx={session:{get:async({sessionID}:{sessionID:string})=>{sessions.push(sessionID);return {title:'Lead'};},context:async()=>{transcriptReads++;await Bun.sleep(1000);return [];}}} as unknown as Context;
  const input={sessionID:'origin',view:'sidebar'} as const,start=performance.now();
@@ -44,9 +45,28 @@ test('cold sidebar snapshots over many live attempts use stored inspections and 
  expect(first.agents[49]).toMatchObject({current:null,usage:{inputTokens:31},resolvedModel:{providerID:'fixture',id:'fallback'},displayState:'failed'});
  expect(first.agents[49]?.attempts.at(-1)?.error).toEqual({code:'FIXTURE',message:'Failed'});expect(first).not.toHaveProperty('result');
  expect(JSON.stringify(first)).not.toContain('private input');expect(JSON.stringify(first)).not.toContain('private output');
- expect(eventReads).toBe(1);expect(await viewSnapshot(ctx,service,input)).toEqual({runs:[first]});expect(eventReads).toBe(1);
+ expect(eventReads).toBe(1);expect(await viewSnapshot(ctx,service,input)).toEqual({runs:[first]});expect(eventReads).toBe(1);expect(artifactReads).toBe(1);
  store.transaction(()=>store.event('run','LogRecorded',{message:'New detail'}));
- expect((await viewSnapshot(ctx,service,input)).runs[0]?.logs).toEqual([...messages,'New detail']);expect(eventReads).toBe(2);
+ expect((await viewSnapshot(ctx,service,input)).runs[0]?.logs).toEqual([...messages,'New detail']);expect(eventReads).toBe(2);expect(artifactReads).toBe(1);
+}));
+
+test('settled outcomes are shared by blob, independent of mutable inspection and unavailable artifacts',()=>fixture(3,1,async(store,service)=>{
+ const output='details only',ref=await store.artifact('run',{ok:false,error:{code:'FIXTURE',message:'Failed',output},usage:{inputTokens:31}});
+ store.transaction(()=>{store.reference('run',ref);store.db.query("UPDATE host_calls SET state='settled',blob=?,bytes=? WHERE ordinal IN (1,2)").run(ref.hash,ref.bytes);store.db.query("UPDATE attempts SET state='settled' WHERE ordinal IN (1,2)").run();for(const id of ['1-0','2-0'])store.db.query("INSERT INTO attempt_results VALUES(?,'run',?,?)").run(id,ref.hash,ref.bytes);});
+ const readArtifact=store.readArtifact.bind(store);let reads=0;store.readArtifact=blob=>{reads++;return readArtifact(blob);};
+ const ctx={session:{get:async()=>({title:'Lead'}),context:async()=>{throw Error('Transcript unavailable');}}} as unknown as Context;
+ const sidebar=()=>viewSnapshot(ctx,service,{sessionID:'origin',view:'sidebar'}),full=()=>viewSnapshot(ctx,service,{sessionID:'origin',view:'full'});
+ const first=await sidebar();expect(await sidebar()).toEqual(first);expect(reads).toBe(1);
+ first.runs[0]!.agents[2]!.usage!.inputTokens=99;
+ const inspection=publicInspection({ordinal:1,attemptId:'1-0'} as never,{activity:[{name:'read',state:{status:'completed',title:'New inspection'}}],permissions:[],usage:{inputTokens:7},session:{}});
+ store.transaction(()=>store.db.query("INSERT INTO native_attempt_details VALUES('run','1-0',?)").run(JSON.stringify(inspection)));
+ const refreshed=await sidebar(),agents=refreshed.runs[0]!.agents;expect(agents[1]).toMatchObject({current:'New inspection',usage:{inputTokens:7}});expect(agents[2]?.usage).toEqual({inputTokens:31});expect(reads).toBe(1);
+ const detailed=await full(),fullReads=reads;expect(detailed.runs[0]?.agents[2]?.attempts[0]?.error).toEqual({code:'FIXTURE',message:'Failed',output});
+ expect(await full()).toEqual(detailed);expect(reads).toBe(fullReads);expect(fullReads).toBeLessThanOrEqual(2);
+ for(const invalidate of store.retentionInvalidators)invalidate();
+ expect(await sidebar()).toEqual(refreshed);expect(reads).toBe(fullReads+1);
+ await rm(join(store.root,'artifacts',ref.hash));
+ const missing=(await sidebar()).runs[0]!.agents;expect(missing[2]?.usage).toBeNull();expect(missing[2]?.attempts[0]).not.toHaveProperty('error');
 }));
 
 
