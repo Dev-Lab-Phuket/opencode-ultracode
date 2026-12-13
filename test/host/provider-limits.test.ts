@@ -30,7 +30,10 @@ for(const parallel of [false,true])test('third quota hit exhausts run-wide waits
  }finally{await host.close();provider.close();}
 },45000);
 test('distant reset fails immediately',async()=>{
- const provider=mockProvider(),host=await PrivateHost.start({plugin,baseURL:provider.url});try{provider.setLimit(1,429,quota(Date.now()+172800000));const run=await setup(host);await until(run.view,r=>r.state==='failed');const inspected=await run.inspect();expect(inspected.limitWaitCount).toBe(0);expect(JSON.stringify(inspected)).toContain('usage limit:');}finally{await host.close();provider.close();}
+ const provider=mockProvider(),host=await PrivateHost.start({plugin,baseURL:provider.url});try{
+ provider.setLimit(1,429,quota(Date.now()+172800000));const run=await setup(host,'return await agent("fixture");');await until(run.view,r=>r.state==='failed');const inspected=await run.inspect();
+ expect(inspected.limitWaitCount).toBe(0);expect(inspected.events.filter((e:any)=>e.type==='AgentStalled')).toHaveLength(0);expect(inspected.attempts).toHaveLength(1);expect(JSON.stringify(inspected)).toContain('usage limit:');
+ }finally{await host.close();provider.close();}
 },30000);
 for(const action of ['stop','pause'])test(action+' interrupts provider wait promptly',async()=>{
  const provider=mockProvider(),host=await PrivateHost.start({plugin,baseURL:provider.url});try{provider.setLimit(1,429,quota(Date.now()+3000));const run=await setup(host);await until(run.inspect,r=>!!r.agents[0]?.limitWait);expect((await run.invoke({action,id:run.id})).error).toBeUndefined();await until(run.view,r=>r.state===(action==='pause'?'paused':'stopped'),5000);if(action==='pause'){await Bun.sleep(6000);expect((await run.invoke({action:'resume',id:run.id})).error).toBeUndefined();await until(run.view,r=>r.state==='succeeded');expect((await run.inspect()).limitWaitCount).toBe(1);}}finally{await host.close();provider.close();}

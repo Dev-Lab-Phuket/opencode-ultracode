@@ -1,4 +1,4 @@
-import { expect, mock, test } from "bun:test"
+import { expect, mock, spyOn, test } from "bun:test"
 import { testRender } from "@opentui/solid"
 import fixture from "./sidebar-live.json"
 import { createSignal } from "solid-js"
@@ -147,6 +147,53 @@ function roadmapContext(list: (input: any) => Promise<any>, choices: any = {}) {
   return { render: () => slot({ get sessionID() { return session() } }), setSession, dialog: () => dialog, commands: () => commands }
 }
 const largeRoadmap = () => ({ id: "one", title: "Roadmap title " + "very long ".repeat(15), specRef: "spec.md", revision: 1, updatedAt: 1, milestones: Array.from({ length: 31 }, (_, i) => ({ id: String(i), title: "Milestone " + i + " " + "long title ".repeat(20), status: "planned", currentFailures: [], runIds: [] })) })
+
+test("roadmap polling stops on owned-child rejection but retries on the next tab after an outage", async () => {
+  const requests: string[] = []
+  const harness = roadmapContext(async ({ sessionId }) => {
+    requests.push(sessionId)
+    if (sessionId === "a") throw { type: "action.rejected", data: { code: "ACTION_OWNED_CHILD_DENIED" } }
+    if (requests.length === 2) throw { type: "rpc.unavailable", message: "HTTP 503" }
+    return { enabled: true, roadmaps: [{ ...largeRoadmap(), title: "Recovered spec", milestones: [] }], selectedRoadmapId: "one" }
+  })
+  const showToast = mock(() => {})
+  const select = mock(async () => undefined)
+  context.ui.toast.show = showToast
+  context.ui.dialog.select = select
+  const timers = new Map<ReturnType<typeof setTimeout>, () => void>()
+  const schedule = globalThis.setTimeout, cancel = globalThis.clearTimeout
+  const timeout = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) => {
+    const id = schedule(fn, ms, ...args)
+    if (ms === 10_000) timers.set(id, fn as () => void)
+    return id
+  })
+  const clear = spyOn(globalThis, "clearTimeout").mockImplementation(id => { timers.delete(id as ReturnType<typeof setTimeout>); cancel(id) })
+  const cleanup = plugin.setup(context)
+  const setup = await testRender(harness.render, { width: 46, height: 20 })
+  try {
+    await setup.renderOnce()
+    expect(requests).toEqual(["a"])
+    expect(timers.size).toBe(0)
+    expect(setup.captureCharFrame().trim()).toBe("")
+    expect(showToast).not.toHaveBeenCalled()
+    await harness.commands().find(command => command.id === "ultracode.roadmaps").run()
+    expect(showToast).toHaveBeenCalledTimes(1)
+    expect(showToast).toHaveBeenCalledWith({ message: "Roadmaps belong to the lead session.", variant: "error" })
+    expect(select).not.toHaveBeenCalled()
+    expect(requests).toEqual(["a"])
+    harness.setSession("b")
+    await setup.renderOnce()
+    expect(requests).toEqual(["a", "b"])
+    expect(setup.captureCharFrame()).toContain("Roadmaps unavailable")
+    expect(timers.size).toBe(1)
+    const [id, tick] = timers.entries().next().value!
+    clearTimeout(id); tick()
+    await setup.renderOnce()
+    expect(requests).toEqual(["a", "b", "b"])
+    expect(setup.captureCharFrame()).toContain("Recovered spec")
+    expect(timers.size).toBe(1)
+  } finally { cleanup(); setup.renderer.destroy(); timeout.mockRestore(); clear.mockRestore() }
+})
 
 test("same-project unrelated tabs never show an unselected sole roadmap, including stale A-B-A responses", async () => {
   const roadmap = largeRoadmap()

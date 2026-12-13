@@ -259,7 +259,8 @@ export class Controller {
   const unreconciled=this.store.calls(id).some(r=>!r.blob&&!['cancelled',...(control.pause?['prepared']:[])].includes(r.state)&&!(control.pause&&pendingLimitWaits(this.store,id).some(w=>w.attemptId===r.attempt_id)));
   if(result.state==='succeeded'&&(this.store.calls(id).length!==result.trace.filter(e=>e.type==='call').length||activityCursor<historicalActivity.length||releaseCursor<releaseOrder.length)){result.state='failed';result.error='REPLAY_DIVERGED: ordinal '+(releaseOrder[releaseCursor]??result.trace.filter(e=>e.type==='call').length+1)+' recorded prefix was not consumed';}
   const state=result.error?.includes('REPLAY_DIVERGED')?'failed':control.stop&&!unreconciled?'stopped':control.pause&&!unreconciled?'paused':result.state==='succeeded'?'succeeded':'failed';
-  if(state==='succeeded')await this.prepareDelivery(id,result.value??null,'succeeded');
+  // Success freezes delivery before settlement; use result finalization as its report endpoint.
+  if(state==='succeeded')await this.prepareDelivery(id,result.value??null,'succeeded',this.store.retentionClock());
   this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run(state,id);this.store.event(id,'RunSettled',{state,error:result.error??null});});
   scheduleRunDigest(this.store,id);
   return {...result,state:state==='paused'||state==='stopped'?'failed':state as RunResult['state']};
@@ -291,21 +292,23 @@ export class Controller {
  private stableRun(id:string){const revisions=this.store.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposal_revisions'").get();return (revisions?(this.store.db.query('SELECT run_id FROM proposal_revisions WHERE proposal_id=?').get(id) as {run_id:string}|null)?.run_id:undefined)??id;}
  /** Prompt length of every agent that actually ran in this attempt; replayed calls are not counted. */
  private promptSizes(id:string){const out:{label:string;chars:number}[]=[];for(const call of this.store.calls(id)){if(!(this.store.db.query('SELECT 1 FROM attempts WHERE run_id=? AND ordinal=? LIMIT 1').get(id,call.ordinal)))continue;try{const spec=object(parseJSON(call.spec));if(typeof spec.prompt==='string')out.push({label:String(spec.label??'agent-'+call.ordinal),chars:spec.prompt.length});}catch{}}return out;}
- async prepareDelivery(id:string,value:unknown,state?:string):Promise<string>{
+ async prepareDelivery(id:string,value:unknown,state?:string,finalizedAt?:number):Promise<string>{
   const existing=this.store.db.query('SELECT id FROM completion_deliveries WHERE run_id=?').get(id) as {id:string}|null;if(existing)return existing.id;
   this.store.transaction(()=>recordVerification(this.store,id,value,'workflow'));
   // Any explicit envelope (passing or failing) settles its milestone; only a plain success awaits verification.
   const envelope=completionVerification(value)!==undefined;
   const returned=value,failures=storedVerification(this.store,id);if(failures.length)value={result:value,verificationFailures:failures};
   const ref=await this.store.artifact(id,value),deliveryId='delivery_'+randomUUID();this.fault('before-outbox');
-  const digest=await runDigest(this.store,id,state);const origin=String(this.store.head(id).origin??'');
+  const digest=await runDigest(this.store,id,state,finalizedAt);const origin=String(this.store.head(id).origin??'');
   // The lead re-reads this text every later turn: failing checks and the result are summarized; inspect keeps them in full.
   const preview=resultPreview(returned,this.store.completionResultChars),run=this.stableRun(id);
   const note=preview.truncated?'Result shortened from '+preview.total+' characters. Read the full result with ultracode_control({action:"inspect",id:"'+run+'"}) (result; add input.resultOffset for later pages).':'';
   // A bound run's rejected roadmapVerification leads the text, ahead of every other notice.
   // Failed checks still settle the milestone (unstable); only an unrecordable envelope leaves it awaiting verification.
   const rejection=envelope?roadmapRejection(this.store,run,completionVerification(returned)):'';
-  const text=rejection+await this.agentFailureNotice(id)+failingChecks(failures)+problemNotice(storedProblems(this.store,id))+(digest.summary??digest.body)+promptNotice(this.promptSizes(id),this.store.promptWarningChars)+(origin?roadmapCheckpoint(this.store,origin,{runId:run,succeeded:state==='succeeded',verified:envelope&&!unrecordable(rejection)}):'')+completionText(preview.text,note);
+  const agentFailure=await this.agentFailureNotice(id);
+  const checkpoint=origin?roadmapCheckpoint(this.store,origin,{runId:run,succeeded:state==='succeeded',verified:envelope&&!unrecordable(rejection)}):'';
+  const text=rejection+agentFailure+failingChecks(failures)+problemNotice(storedProblems(this.store,id))+checkpoint+(digest.summary??digest.body)+promptNotice(this.promptSizes(id),this.store.promptWarningChars)+completionText(preview.text,note,digest.state!=='succeeded'||!!agentFailure);
   this.store.transaction(()=>{this.store.reference(id,ref);this.store.db.query('INSERT INTO completion_deliveries VALUES(?,?,?,?,?)').run(deliveryId,id,'prepared',ref.hash,ref.bytes);rememberDelivery(this.store,deliveryId,text);this.store.event(id,'NotificationPrepared',{deliveryId,...ref});});this.fault('after-outbox');return deliveryId;
  }
  async deliver(id:string,sink:Delivery):Promise<void>{

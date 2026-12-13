@@ -26,6 +26,9 @@ import {modelLookup} from './models';
 import {resolveOriginAgent,originDirectory} from './origin';
 import {progressionError} from '../roadmap/progression';
 type Session=Awaited<ReturnType<Context['session']['get']>>;
+type ToolCall={sessionID:string;messageID:string;id:string};
+const toolCallKey=(messageID:string,id:string,name:string)=>JSON.stringify([messageID,id,name]);
+class ToolRefusal extends Tool.Error {constructor(readonly code:string,message=code){super({message});}}
 const digest=(value:unknown)=>createHash('sha256').update(canonical(value)).digest('hex');
 // Host transcripts grow without bound; compare them by fingerprint, never through the bounded journal encoder.
 const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)??'null').digest('hex');
@@ -49,6 +52,7 @@ export interface NativeRun {
  recoveryObservation?(p:Prepared,signature:string,since:number):number;
  autoResume?:boolean;
  resumeInterruptedTools?:boolean;
+ failOnRefusedTools?:boolean;
  modelAvailabilityTimeoutMs?:number;
  stallMs?:number;
  /** Tool calls (nested Code Mode calls included) one owned session may start before it is interrupted; 0 disables. */
@@ -69,7 +73,7 @@ export interface NativeRun {
  ownsSession(sessionID:string):boolean;
  authorizeSession?(sessionID:string,guard:()=>Promise<void>):()=>void;
 }
-interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
+interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
 export class OpenCodeAdapter implements DurableAdapter {
  private bindings=new Map<string,Binding>();
  private registrations:{dispose():Promise<void>}[]=[];
@@ -82,13 +86,22 @@ export class OpenCodeAdapter implements DurableAdapter {
  private recoveringTools=new Map<string,Promise<boolean>>();
  private continuationProgress=new Map<string,{input:string;progress:string}>();
  private toolCalls=new Map<string,number>();
+ /** Record only failures before the tool body starts, not errors returned by the body. */
+ private refuseTool(call:ToolCall,name:string,error:unknown):never{
+  const binding=this.bindings?.get(call.sessionID);
+  if(binding&&call.id&&this.config.failOnRefusedTools!==false){
+   binding.refusals??=new Map();
+   binding.refusals.set(toolCallKey(call.messageID,call.id,name),error instanceof ToolRefusal?error.code:'TOOL_GUARD_REFUSED');
+  }
+  throw error;
+ }
  /** A running tool suspends the stall window, so a tool loop (for example a Code Mode script polling forever) needs its own bound. */
  private countToolCall(sessionID:string){
   const limit=this.config.maxToolCalls??DEFAULT_MAX_TOOL_CALLS;if(limit<=0)return;
   this.toolCalls??=new Map();const count=(this.toolCalls.get(sessionID)??0)+1;this.toolCalls.set(sessionID,count);if(count<=limit)return;
   const reason='TOOL_CALL_LIMIT: the agent started more than '+limit+' tool calls (maxToolCalls) and was interrupted';
   if(!this.interruptionReasons.has(sessionID)){this.interruptionReasons.set(sessionID,reason);void this.ctx.session.interrupt({sessionID}).catch(()=>{});}
-  throw new Tool.Error({message:reason});
+  throw new ToolRefusal('TOOL_CALL_LIMIT',reason);
  }
  private suspended=false;
  suspend(){this.suspended=true;for(const wait of this.idleWaits?.values()??[])wait.abort.abort();this.idleWaits?.clear();}
@@ -153,14 +166,14 @@ export class OpenCodeAdapter implements DurableAdapter {
   const inputs=transcript.filter(m=>m.type==='user'),expected=[b.prepared.inputId,...this.repairs(b.prepared).map(r=>r.id)];
   if(inputs.length!==expected.length||inputs.some((m,i)=>m.id!==expected[i]))throw new Tool.Error({message:'EXCLUSIVE_INPUT_REQUIRED'});
   const types=transcript.map(m=>m.type),inputIndex=types.lastIndexOf('user'),idleIndex=types.lastIndexOf('idle'),assistantIndex=types.lastIndexOf('assistant');
-  if(idleIndex>=inputIndex)throw new Tool.Error({message:execution.outcome?'ATTEMPT_TERMINAL':'EXECUTION_CORRELATION_REQUIRED'});
+  if(idleIndex>=inputIndex)throw new ToolRefusal(execution.outcome?'ATTEMPT_TERMINAL':'EXECUTION_CORRELATION_REQUIRED');
   const assistant=transcript[assistantIndex];
-  if(assistant?.type!=='assistant'||assistant.id!==messageID||assistant.time.completed!==undefined||assistantIndex<=inputIndex)throw new Tool.Error({message:'EXECUTION_CORRELATION_REQUIRED'});
+  if(assistant?.type!=='assistant'||assistant.id!==messageID||assistant.time.completed!==undefined||assistantIndex<=inputIndex)throw new ToolRefusal('EXECUTION_CORRELATION_REQUIRED');
   // A new native execution advances busy without clearing the previous idle/outcome.
   if(execution.outcome){
    const idle=transcript[idleIndex],transcriptIdle=idle?.type==='idle'?this.nativeTime(idle.time.created):undefined;
    const sessionIdle=this.nativeTime(execution.time.idle),busy=this.nativeTime((execution.time as {busy?:unknown}).busy),created=this.nativeTime(assistant.time.created);
-   if(idle?.type!=='idle'||idle.outcome!==execution.outcome||transcriptIdle===undefined||sessionIdle===undefined||busy===undefined||created===undefined||!(transcriptIdle<=sessionIdle&&sessionIdle<busy&&busy<=created))throw new Tool.Error({message:'ATTEMPT_TERMINAL'});
+   if(idle?.type!=='idle'||idle.outcome!==execution.outcome||transcriptIdle===undefined||sessionIdle===undefined||busy===undefined||created===undefined||!(transcriptIdle<=sessionIdle&&sessionIdle<busy&&busy<=created))throw new ToolRefusal('ATTEMPT_TERMINAL');
   }
   // Recheck synchronous authority after the native reads: no await follows these checks.
   this.localAuthority(b,sessionID);
@@ -176,7 +189,11 @@ export class OpenCodeAdapter implements DurableAdapter {
   this.registrations.push(await this.ctx.session.hook('context',async event=>{const b=await this.guard(event.sessionID);if(!b)return;const temperature=this.config.roles?.[b.prepared.spec.role]?.temperature;if(temperature!==undefined)event.options.temperature=temperature;}));
   // Recheck authority at the actual native tool body, after native permission awaits. Never assert new permissions.
   // Preserve native question/form location context; owned children remain denied by the hooks below.
-  this.registrations.push(await this.ctx.tool.transform(editor=>{for(const entry of editor.list()){if(['question','form'].includes(String(entry.id)))continue;editor.update(entry.id,tool=>{const execute=tool.execute;tool.execute=async(input,context)=>{const binding=await this.executableAuthority(context.sessionID,context.messageID);if(binding?.prepared.spec.isolation&&isolationPushDenied(String(entry.id),input))throw new Tool.Error({message:'ISOLATION_PUSH_PROHIBITED'});// While the tool runs: local authority (owner, attempt, run state, revocation) often; the native re-read, which
+  this.registrations.push(await this.ctx.tool.transform(editor=>{for(const entry of editor.list()){if(['question','form'].includes(String(entry.id)))continue;editor.update(entry.id,tool=>{const execute=tool.execute;tool.execute=async(input,context)=>{
+    let binding:Binding|undefined;
+    try{binding=await this.executableAuthority(context.sessionID,context.messageID);if(binding?.prepared.spec.isolation&&isolationPushDenied(String(entry.id),input))throw new ToolRefusal('ISOLATION_PUSH_PROHIBITED');}
+    catch(error){this.refuseTool(context,String(entry.id),error);}
+    // While the tool runs: local authority (owner, attempt, run state, revocation) often; the native re-read, which
     // loads the whole transcript, only every toolFullCheckMs. Stop and pause interrupt the session directly.
     let checking=false,lastFull=Date.now();const timer=binding?setInterval(()=>{if(checking)return;checking=true;const full=Date.now()-lastFull>=adapterTiming().toolFullCheckMs;void (full?this.executableAuthority(context.sessionID,context.messageID).then(()=>{lastFull=Date.now();}):Promise.resolve().then(()=>this.localAuthority(binding,context.sessionID))).catch(async(error)=>{clearInterval(timer);this.interruptionReasons.set(context.sessionID,String(error));await this.ctx.session.interrupt({sessionID:context.sessionID});}).finally(()=>{checking=false;});},adapterTiming().toolCheckMs):undefined;try{return await execute(input,context);}finally{if(timer)clearInterval(timer);}};});}}));
   this.registrations.push(await this.ctx.session.hook('prompt',async event=>{
@@ -194,21 +211,21 @@ export class OpenCodeAdapter implements DurableAdapter {
    if(this.config.resourceSignals!==false){const created=this.nativeTime((await this.ctx.session.get({sessionID:event.sessionID})).time.created);event.system.push({type:'text',text:resourceSignalText({elapsedMs:created===undefined?0:Date.now()-created,stallMs:b.prepared.spec.stallMs??this.config.stallMs??DEFAULT_STALL_MS,toolCalls:this.toolCalls?.get(event.sessionID)??0,maxToolCalls:this.config.maxToolCalls??DEFAULT_MAX_TOOL_CALLS})});}
    if(this.config.problemReports!==false&&PROBLEM_TOOL in event.tools)event.system.push({type:'text',text:PROBLEM_INSTRUCTION});
   }));
-  this.registrations.push(await this.ctx.tool.hook('execute.before',async event=>{
+  this.registrations.push(await this.ctx.tool.hook('execute.before',async event=>{try{
    const b=await this.executableAuthority(event.sessionID,event.messageID);if(!b)return;
-   this.countToolCall(event.sessionID);if(this.denied(b.prepared.spec.role,event.tool))throw new Tool.Error({message:'TOOL_PROHIBITED:'+event.tool});
+   this.countToolCall(event.sessionID);if(this.denied(b.prepared.spec.role,event.tool))throw new ToolRefusal('TOOL_PROHIBITED','TOOL_PROHIBITED:'+event.tool);
     // A whole-tool deny in any permission layer (origin, agent, global, run, tier) is enforced here as well: hosts may
     // still run a tool they hid from the model, for example OpenCode 2.4 repairing a direct call to a Code Mode tool.
     // Only a deny covering every resource counts; resource-scoped allows (skill lists, paths) stay with native evaluation.
-    if(b.layers.some(layer=>{const last=[...layer].reverse().find(r=>r.action!==DEFAULT_ACTION&&match(event.tool,r.action));return last?.effect==='deny'&&last.resource==='*';}))throw new Tool.Error({message:'TOOL_PROHIBITED:'+event.tool});
+    if(b.layers.some(layer=>{const last=[...layer].reverse().find(r=>r.action!==DEFAULT_ACTION&&match(event.tool,r.action));return last?.effect==='deny'&&last.resource==='*';}))throw new ToolRefusal('TOOL_PROHIBITED','TOOL_PROHIBITED:'+event.tool);
    const definition=this.config.roles?.[b.prepared.spec.role];
    // Native skill input is {id}; permission resources carry that same ID.
-   if(event.tool==='skill'&&definition?.skills){const id=(event.input as {id?:unknown}|null)?.id;if(typeof id!=='string'||!id.length||!listed(id,definition.skills))throw new Tool.Error({message:'SKILL_PROHIBITED: '+(typeof id==='string'&&id.length?JSON.stringify(id):'<missing or invalid id>')+'; configured skills: '+JSON.stringify(definition.skills)});}
-   if(b.prepared.spec.isolation&&isolationPushDenied(event.tool,event.input))throw new Tool.Error({message:'ISOLATION_PUSH_PROHIBITED'});
+   if(event.tool==='skill'&&definition?.skills){const id=(event.input as {id?:unknown}|null)?.id;if(typeof id!=='string'||!id.length||!listed(id,definition.skills))throw new ToolRefusal('SKILL_PROHIBITED','SKILL_PROHIBITED: '+(typeof id==='string'&&id.length?JSON.stringify(id):'<missing or invalid id>')+'; configured skills: '+JSON.stringify(definition.skills));}
+   if(b.prepared.spec.isolation&&isolationPushDenied(event.tool,event.input))throw new ToolRefusal('ISOLATION_PUSH_PROHIBITED');
    // Independent deny before native effects, including Code Mode nested dispatch.
    // Native permission approval may have waited while prompt, stop or ownership changed.
    await this.executableAuthority(event.sessionID,event.messageID);
-  }));
+  }catch(error){this.refuseTool(event,event.tool,error);}}));
   this.registrations.push(await this.ctx.permission.hook('evaluate',async event=>{
    const b=await this.guard(event.sessionID);if(!b)return;
    if(this.denied(b.prepared.spec.role,event.action,event.action)){event.effect='deny';return;}
@@ -338,10 +355,14 @@ export class OpenCodeAdapter implements DurableAdapter {
   const silentReconnect=restartInput&&latestIdle>Math.max(previousUser,latestAssistant)&&latestIdle<latestUser&&idle?.type==='idle'&&idle.outcome==='failed'&&reconnectRefusal(idle.error??(latestAssistant>previousUser&&previousFinal?.type==='assistant'?previousFinal.error:undefined));
   if(!terminalCurrent||unfinished||permissions.length||users.length<expected.length)return {progress,retry,session,permissions,activity,usage,idleCurrent,unresolvedTools,staleTools,interruptedTurn,runningTools,continuationProgress,silentReconnect,value:undefined};
   let value:Outcome;let rawOutput="";
-  const limit=classifyLimit(settledProviderError(undefined,messages.slice(latestUser+1)),b.model.providerID,b.model.id,this.config.limitWaitCount?.()??0);
+  const finalTurn=messages.slice(latestUser+1);
+  const limit=classifyLimit(settledProviderError(undefined,finalTurn),b.model.providerID,b.model.id,this.config.limitWaitCount?.()??0);
+  // Refusal settlement uses the last admitted input, not the wider recovery window above.
+  const refusal=session.outcome==='succeeded'&&!limit&&this.config.failOnRefusedTools!==false?this.finalRefusal(finalTurn,b.refusals):undefined;
   if(session.outcome!=='succeeded'||limit){value={ok:false,error:{code:limit?'PROVIDER_LIMIT':'NATIVE_'+session.outcome!.toUpperCase(),message:this.interruptionReasons.get(p.sessionId)??limit?.message??nativeFailureReason(session,messages),...(limit?{limit}:{}),retryable:false,outcomeCertainty:'known_terminal'},usage};}
+  else if(refusal)value={ok:false,error:{code:'AGENT_TOOLS_REFUSED',message:refusal,retryable:false,outcomeCertainty:'known_terminal'},usage};
   else {try{
-   const final=assistants.at(-1);if(!final||!final.time.completed)throw Error('FINAL_RESPONSE_MISSING');
+   if(!final||!final.time.completed)throw Error('FINAL_RESPONSE_MISSING');
    const text=final.content.filter(c=>c.type==='text').map(c=>c.type==='text'?c.text:'').join('');rawOutput=text;
    const plain=p.spec.outputSchema===undefined;value={ok:true,output:plain?text:parseAgentOutput(text,p.spec.outputSchema),usage};
   }catch(e){value={ok:false,error:{code:'OUTPUT_INVALID',message:e instanceof Error?e.message:String(e),output:rawOutput.slice(0,16384),retryable:false,outcomeCertainty:'known_terminal'},usage};}}
@@ -349,6 +370,18 @@ export class OpenCodeAdapter implements DurableAdapter {
    const next=this.repairs(p,value.error.message).at(-1)!;await this.repair(p,next);return {progress,retry,session,permissions,activity,usage,value:undefined};
   }
   return {progress,retry,session,permissions,activity,usage,continuationProgress,value};
+ }
+ private finalRefusal(messages:Awaited<ReturnType<Context['session']['context']>>,refusals?:Map<string,string>){
+  const refused=new Set<string>();
+  for(const m of messages){if(m.type!=='assistant')continue;for(const c of m.content){
+   if(c.type!=='tool')continue;
+   if(c.state.status!=='error'||c.executed===true)return;
+   // Native 'aborted' and 'tool.execution' are not permission-specific.
+   const code=refusals?.get(toolCallKey(m.id,c.id,c.name))??(c.state.error?.type==='permission.rejected'?'PERMISSION_REJECTED':undefined);
+   if(!code)return;
+   refused.add(c.name.slice(0,80)+' ('+code+')');
+  }}
+  if(refused.size)return 'All tool calls in the final turn were refused: '+[...refused].slice(0,6).join(', ')+(refused.size>6?', …':'');
  }
  private async readOnlyRecovery(p:Prepared){return mutationActions.every(action=>this.denied(p.spec.role,action));}
  async retireReadOnly(p:Prepared):Promise<'confirmed'|'unknown'>{if(!await this.readOnlyRecovery(p))return 'unknown';return this.interruptPrepared(p);}

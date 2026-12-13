@@ -46,7 +46,7 @@ test('a tolerated lost agent outcome keeps the run result, shows as failed and c
   const ctx={session:{get:async({sessionID}:any)=>({id:sessionID})}} as unknown as Context;
   const view=(await viewSnapshot(ctx,service,'origin')).runs[0] as any;expect(view.displayState).toBe('failed');expect(view.result).toEqual({a:'a',b:null});
   const text=(store.db.query('SELECT t.text FROM delivery_texts t JOIN completion_deliveries d ON d.id=t.id WHERE d.run_id=?').get(run.physicalId) as {text:string}).text;
-  expect(text.startsWith('WARNING: 1 of 2 agents did not succeed: b (RECONCILIATION_UNKNOWN, outcome lost).')).toBe(true);expect(text).toContain('resumeFromRunId:"'+run.id+'"');expect(text).toContain('## Receipt');expect(text).toContain('"failed":1');
+  expect(text.startsWith('WARNING: 1 of 2 agents did not succeed: b (RECONCILIATION_UNKNOWN, outcome lost).')).toBe(true);expect(text).toContain('resumeFromRunId:"'+run.id+'"');expect(text).toContain('before the next step. To retry, call ultracode_run with resumeFromRunId set to this run ID; succeeded agents replay.\n');expect(text).toContain('## Receipt');expect(text).toContain('"failed":1');
   expect(await service.needsRetry(run.physicalId)).toBe(true);
   lose=false;await service.run({source:tolerant,origin:'origin',resumeFromRunId:run.id});await service.wait(service.runs()[0].physicalId);
   expect(service.runs()).toHaveLength(1);expect(service.status(run.id).state).toBe('succeeded');

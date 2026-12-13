@@ -64,7 +64,7 @@ export default Plugin.define({
     const notified = new Set<string>()
     const abort = new AbortController()
     const rpc = context.client.rpc(view)
-    const roadmapRead = context.client.rpc({ id: "ultracode.roadmaps", methods: { list: { input: { type: "object", properties: { sessionId: { type: "string" } }, additionalProperties: false }, output: { type: "object" } } }, events: {} } as const)
+    const roadmapRead = context.client.rpc({ id: "ultracode.roadmaps", methods: { list: { input: { type: "object", properties: { sessionId: { type: "string" } }, additionalProperties: false }, output: { type: "object" }, errors: actionErrors } }, events: {} } as const)
     const roadmapWrite = context.client.rpc({ id: "ultracode.roadmap", methods: { request: { input: { type: "object", properties: { sessionId: { type: "string" }, operation: { type: "string", enum: ["select"] }, roadmapId: { type: "string" } }, required: ["sessionId", "operation"], additionalProperties: false }, output: { type: "object" } } }, events: {} } as const)
     const [roadmaps, setRoadmaps] = createSignal<RoadmapSnapshot>({ roadmaps: [], enabled: false })
     const [roadmapError, setRoadmapError] = createSignal("")
@@ -76,27 +76,43 @@ export default Plugin.define({
     const sessionRoadmaps = new Map<string, RoadmapSnapshot>()
     const rememberRoadmaps = (sessionID: string, next: RoadmapSnapshot) => { sessionRoadmaps.delete(sessionID); sessionRoadmaps.set(sessionID, next); if (sessionRoadmaps.size > 32) sessionRoadmaps.delete(sessionRoadmaps.keys().next().value!) }
     let roadmapTimer: ReturnType<typeof setTimeout> | undefined
+    let roadmapDeniedFor: string | undefined
+    const currentRoadmapVisit = (sessionId: string, generation: number) => !disposed && generation === roadmapGeneration && sessionId === viewedSession()
+    function clearRoadmapTimer() {
+      if (roadmapTimer) clearTimeout(roadmapTimer)
+      roadmapTimer = undefined
+    }
     async function refreshRoadmaps() {
       const sessionId = viewedSession()
-      if (disposed || !sessionId || roadmapPending.has(sessionId)) return
+      if (disposed || !sessionId || sessionId === roadmapDeniedFor || roadmapPending.has(sessionId)) return
       const generation = roadmapGeneration
       const request = {}
       roadmapPending.set(sessionId, request)
       try {
         const value = await roadmapRead.list({ sessionId }, { location: context.location ?? context.data.location.default(), signal: abort.signal }) as RoadmapSnapshot
         if (!Array.isArray(value.roadmaps) || typeof value.enabled !== "boolean") throw Error("Invalid roadmap snapshot")
-        if (!disposed && generation === roadmapGeneration && sessionId === viewedSession()) { rememberRoadmaps(sessionId, value); setRoadmaps(previous => JSON.stringify(previous) === JSON.stringify(value) ? previous : value); setRoadmapError(""); setNow(Date.now()) }
-      } catch { if (!disposed && generation === roadmapGeneration && sessionId === viewedSession()) setRoadmapError(roadmaps().roadmaps.length ? "Stale · roadmap refresh unavailable" : "Roadmaps unavailable") }
-      finally {
+        if (currentRoadmapVisit(sessionId, generation)) { rememberRoadmaps(sessionId, value); setRoadmaps(previous => JSON.stringify(previous) === JSON.stringify(value) ? previous : value); setRoadmapError(""); setNow(Date.now()) }
+      } catch (error) {
+        if (!currentRoadmapVisit(sessionId, generation)) return
+        const rejection = error as { type?: unknown; data?: { code?: unknown } } | null | undefined
+        if (rejection?.type === "action.rejected" && rejection.data?.code === "ACTION_OWNED_CHILD_DENIED") {
+          roadmapDeniedFor = sessionId
+          clearRoadmapTimer()
+          sessionRoadmaps.delete(sessionId)
+          setRoadmaps({ roadmaps: [], enabled: false })
+          setRoadmapError("")
+        } else setRoadmapError(roadmaps().roadmaps.length ? "Stale · roadmap refresh unavailable" : "Roadmaps unavailable")
+      } finally {
         if (roadmapPending.get(sessionId) === request) roadmapPending.delete(sessionId)
-        if (!disposed && !roadmapTimer) roadmapTimer = setTimeout(() => { roadmapTimer = undefined; void refreshRoadmaps() }, 10_000)
+        if (currentRoadmapVisit(sessionId, generation) && sessionId !== roadmapDeniedFor && !roadmapTimer) roadmapTimer = setTimeout(() => { roadmapTimer = undefined; void refreshRoadmaps() }, 10_000)
       }
     }
     async function roadmapPicker() {
       const sessionId = viewedSession()
       const generation = roadmapGeneration
       await refreshRoadmaps()
-      if (generation !== roadmapGeneration || sessionId !== viewedSession()) return
+      if (disposed || generation !== roadmapGeneration || sessionId !== viewedSession()) return
+      if (sessionId && sessionId === roadmapDeniedFor) { context.ui.toast.show({ message: "Roadmaps belong to the lead session.", variant: "error" }); return }
       if (!sessionId || !roadmaps().roadmaps.length) { context.ui.toast.show({ message: roadmapError() || "No project roadmaps yet." }); return }
       const chosen = await context.ui.dialog.select({ title: "Project roadmaps · select for this session", options: roadmaps().roadmaps.map(item => ({ title: plain(item.title), value: item.id, description: roadmapSummary(item) })) })
       if (!chosen || generation !== roadmapGeneration || sessionId !== viewedSession()) return
@@ -318,7 +334,7 @@ export default Plugin.define({
     }
     function Sidebar(props: { sessionID: string }) {
       const { theme } = usePlugin()
-      createEffect(() => { const sessionID = props.sessionID; untrack(() => { if (sidebarSession !== sessionID) { setRuns(sessionRuns.get(sessionID) ?? []); setError(""); roadmapGeneration++; roadmapPending.clear(); setRoadmaps(sessionRoadmaps.get(sessionID) ?? { roadmaps: [], enabled: false }); setRoadmapError(""); sidebarSession = sessionID } void refresh(); void refreshRoadmaps() }) })
+      createEffect(() => { const sessionID = props.sessionID; untrack(() => { if (sidebarSession !== sessionID) { setRuns(sessionRuns.get(sessionID) ?? []); setError(""); roadmapGeneration++; roadmapPending.clear(); roadmapDeniedFor = undefined; clearRoadmapTimer(); setRoadmaps(sessionRoadmaps.get(sessionID) ?? { roadmaps: [], enabled: false }); setRoadmapError(""); sidebarSession = sessionID } void refresh(); void refreshRoadmaps() }) })
       return <Show when={visible().length || roadmaps().enabled || roadmapError()}>
         <box flexDirection="column" gap={0}>
           <Show when={!roadmaps().enabled && roadmapError()}><text fg={themeColors(theme, {}).muted}>{roadmapError()}</text></Show>
@@ -351,6 +367,6 @@ export default Plugin.define({
       timer = setTimeout(() => { timer = undefined; void refresh() }, Math.max(0, IDLE_EVENT_MS - (Date.now() - lastFetch)))
     })
     void refresh()
-    return () => { disposed = true; abort.abort(); if (timer) clearTimeout(timer); if (expiry) clearTimeout(expiry); if (roadmapTimer) clearTimeout(roadmapTimer); stopEvents(); stopSlot() }
+    return () => { disposed = true; abort.abort(); if (timer) clearTimeout(timer); if (expiry) clearTimeout(expiry); clearRoadmapTimer(); stopEvents(); stopSlot() }
   },
 })

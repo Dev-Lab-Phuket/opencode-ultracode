@@ -30,6 +30,8 @@ test('installed action RPC durably dismisses terminal runs without deleting insp
   let child:string|undefined;for(let i=0;i<200&&!child;i++){child=(await snapshot())[0]?.agents[0]?.sessionID;if(!child)await Bun.sleep(30);}expect(child).toBeDefined();
   for(let i=0;i<200&&!provider.requests;i++)await Bun.sleep(30);expect(provider.requests).toBeGreaterThan(0);
   await rejected('dismiss',id,child!,'ACTION_OWNED_CHILD_DENIED');
+  const roadmaps=await host.response('POST','/api/rpc/ultracode.roadmaps/list',{input:{sessionId:child}});
+  expect(roadmaps.ok).toBe(false);expect(await roadmaps.json()).toMatchObject({type:'action.rejected',data:{code:'ACTION_OWNED_CHILD_DENIED'}});
   // Controls add no permission prompts under an ordinary native allow-all session.
   expect(unwrap(await host.request('GET','/api/session/'+origin.id+'/permission'))).toEqual([]);expect(unwrap(await host.request('GET','/api/session/'+child+'/permission'))).toEqual([]);
   await action('stop',id);await settle('stopped');expect((await snapshot())[0].id).toBe(id);expect((await snapshot())[0].retryCount).toBe(1);
