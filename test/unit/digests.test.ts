@@ -7,6 +7,13 @@ import {runDigest,digestFile,writeDigest,scheduleDigest,flushDigests,scheduleRun
 import {nativeDelivery} from '../../src/host/delivery';
 async function fixture(){const root=await mkdtemp(join(tmpdir(),'uc-digest-'));const store=await Store.open(root,join(root,'data'));store.acquire();store.transaction(()=>store.db.query('INSERT INTO runs(id,identity,snapshot,state) VALUES(?,?,?,?)').run('r','h',JSON.stringify({workspace:root,policy:{},args:{goal:'Readable goal'},baseline:{}}),'succeeded'));return {root,store,async close(){await flushDigests(store);store.release();store.close();await rm(root,{recursive:true,force:true});}};}
 test('run rendering is deterministic, bounded, fence safe and private; equal writes skip and missing files regenerate',async()=>{const f=await fixture();try{const {store}=f;const snapshot=JSON.parse(store.get('r').snapshot);snapshot.args.goal='~~~\n'+'x'.repeat(20000);store.db.query('UPDATE runs SET snapshot=? WHERE id=?').run(JSON.stringify(snapshot),'r');const first=await runDigest(store,'r');expect(await runDigest(store,'r')).toEqual(first);expect(first.body.length).toBeLessThanOrEqual(10000);expect(first.body).not.toContain('~~~');expect(first.body).not.toContain('prompt');await writeDigest(store,first);const path=join(store.root,'digests','run-r.md');expect((await stat(path)).mode&0o777).toBe(0o600);const before=(await stat(path)).mtimeMs;await writeDigest(store,first);expect((await stat(path)).mtimeMs).toBe(before);await unlink(path);scheduleRunDigest(store,'r');await flushDigests(store);expect(await Bun.file(path).text()).toBe(digestFile(first));}finally{await f.close();}});
+test('failing check commands are redacted and bounded in the digest',async()=>{const f=await fixture();try{
+ const {store}=f,command='TOKEN=example-value npm test '+'x'.repeat(4096);
+ store.transaction(()=>store.event('r','VerificationFailed',{command,exitCode:1,outputExcerpt:'failed',source:'result'}));
+ const {body}=await runDigest(store,'r');expect(body).not.toContain('example-value');
+ expect(body).toStartWith('## Failing checks\n');
+ expect(JSON.parse(body.split('\n')[1]!).command).toBe(('TOKEN=[REDACTED] npm test '+'x'.repeat(4096)).slice(0,4096));
+ }finally{await f.close();}});
 test('receipt shows reported usage but not live HEAD, empty Git evidence or absent waits',async()=>{const f=await fixture();try{
  const {root,store}=f;for(const args of [['init','-b','fixture'],['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-m','live only']])expect(Bun.spawnSync(['git','-c','core.hooksPath=/dev/null',...args],{cwd:root}).exitCode).toBe(0);
  const head=Bun.spawnSync(['git','rev-parse','HEAD'],{cwd:root}).stdout.toString().trim();expect(head).toHaveLength(40);

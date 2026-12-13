@@ -156,6 +156,10 @@ test("roadmap polling stops on owned-child rejection but retries on the next tab
     if (requests.length === 2) throw { type: "rpc.unavailable", message: "HTTP 503" }
     return { enabled: true, roadmaps: [{ ...largeRoadmap(), title: "Recovered spec", milestones: [] }], selectedRoadmapId: "one" }
   })
+  const showToast = mock(() => {})
+  const select = mock(async () => undefined)
+  context.ui.toast.show = showToast
+  context.ui.dialog.select = select
   const timers = new Map<ReturnType<typeof setTimeout>, () => void>()
   const schedule = globalThis.setTimeout, cancel = globalThis.clearTimeout
   const timeout = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) => {
@@ -171,6 +175,12 @@ test("roadmap polling stops on owned-child rejection but retries on the next tab
     expect(requests).toEqual(["a"])
     expect(timers.size).toBe(0)
     expect(setup.captureCharFrame().trim()).toBe("")
+    expect(showToast).not.toHaveBeenCalled()
+    await harness.commands().find(command => command.id === "ultracode.roadmaps").run()
+    expect(showToast).toHaveBeenCalledTimes(1)
+    expect(showToast).toHaveBeenCalledWith({ message: "Roadmaps belong to the lead session.", variant: "error" })
+    expect(select).not.toHaveBeenCalled()
+    expect(requests).toEqual(["a"])
     harness.setSession("b")
     await setup.renderOnce()
     expect(requests).toEqual(["a", "b"])

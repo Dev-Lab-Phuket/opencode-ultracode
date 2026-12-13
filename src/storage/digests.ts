@@ -94,7 +94,7 @@ async function runDigestDetails(store:Store,id:string,state?:string,finalizedAt?
  md.add('## Receipt',field(metrics,Infinity)+(usageNumber(inputTokens)?'\nInput tokens: '+inputTokens:'')+(usageNumber(outputTokens)?'\nOutput tokens: '+outputTokens:''),800);
  await units(store,id,md);
  const summary=md.finish(),failures=storedVerification(store,id);
- const evidence=failures.length?'## Failing checks\n'+failures.map(f=>JSON.stringify({command:f.command,exitCode:f.exitCode,outputExcerpt:field(f.outputExcerpt,4096),source:f.source})).join('\n')+'\n\n':'';
+ const evidence=failures.length?'## Failing checks\n'+failures.map(f=>JSON.stringify({command:field(f.command,4096),exitCode:f.exitCode,outputExcerpt:field(f.outputExcerpt,4096),source:f.source})).join('\n')+'\n\n':'';
  return {id:'run-'+stable(store,id),kind:'run',repo,runId:stable(store,id),state:final,branch,commit:null,updatedAt:t.updatedAt,body:evidence+summary,summary};
 }
 export function digestFile(d:Digest){const values:Record<string,unknown>={ultracode:1,id:d.id,kind:d.kind,repo:d.repo,project:basename(d.repo),...(d.runId?{runId:d.runId}:{}),state:d.state,branch:d.branch,commit:d.commit,updatedAt:iso(d.updatedAt)};return '---\n'+Object.entries(values).map(([k,v])=>k+': '+JSON.stringify(v)).join('\n')+'\n---\n\n'+d.body;}

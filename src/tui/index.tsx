@@ -111,7 +111,8 @@ export default Plugin.define({
       const sessionId = viewedSession()
       const generation = roadmapGeneration
       await refreshRoadmaps()
-      if (generation !== roadmapGeneration || sessionId !== viewedSession() || (sessionId && sessionId === roadmapDeniedFor)) return
+      if (disposed || generation !== roadmapGeneration || sessionId !== viewedSession()) return
+      if (sessionId && sessionId === roadmapDeniedFor) { context.ui.toast.show({ message: "Roadmaps belong to the lead session.", variant: "error" }); return }
       if (!sessionId || !roadmaps().roadmaps.length) { context.ui.toast.show({ message: roadmapError() || "No project roadmaps yet." }); return }
       const chosen = await context.ui.dialog.select({ title: "Project roadmaps · select for this session", options: roadmaps().roadmaps.map(item => ({ title: plain(item.title), value: item.id, description: roadmapSummary(item) })) })
       if (!chosen || generation !== roadmapGeneration || sessionId !== viewedSession()) return
