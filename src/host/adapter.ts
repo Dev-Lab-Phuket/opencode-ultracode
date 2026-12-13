@@ -90,7 +90,8 @@ export class OpenCodeAdapter implements DurableAdapter {
  private refuseTool(call:ToolCall,name:string,error:unknown):never{
   const binding=this.bindings?.get(call.sessionID);
   if(binding&&call.id&&this.config.failOnRefusedTools!==false){
-   (binding.refusals??=new Map()).set(toolCallKey(call.messageID,call.id,name),error instanceof ToolRefusal?error.code:'TOOL_GUARD_REFUSED');
+   binding.refusals??=new Map();
+   binding.refusals.set(toolCallKey(call.messageID,call.id,name),error instanceof ToolRefusal?error.code:'TOOL_GUARD_REFUSED');
   }
   throw error;
  }
