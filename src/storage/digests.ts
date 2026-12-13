@@ -17,6 +17,10 @@ const iso=(n:number)=>new Date(n).toISOString();
 // Render plain text only: a field can never open a Markdown code fence.
 function cleanField(value:unknown):string{return Array.from(String(typeof value==='string'?redactDigest(value):JSON.stringify(redactDigest(value))??'')).map(c=>c.charCodeAt(0)<32?(c==='\n'?c:' '):c).join('').replace(/\x60/g,"'").replace(/~/g,'-');}
 export function field(value:unknown,limit=600):string{return cleanField(value).slice(0,limit);}
+function evidenceCommand(command:string):string{
+ const text=String(redactDigest(command)),limit=4096,marker=' … [truncated; see ultracode_control inspect]';
+ return text.length>limit?text.slice(0,limit-marker.length)+marker:text;
+}
 const summaryLimit=8500,omission='Report detail omitted; use ultracode_control inspect for the full result.\n\n';
 class Markdown {
  private length=0;
@@ -94,7 +98,8 @@ async function runDigestDetails(store:Store,id:string,state?:string,finalizedAt?
  md.add('## Receipt',field(metrics,Infinity)+(usageNumber(inputTokens)?'\nInput tokens: '+inputTokens:'')+(usageNumber(outputTokens)?'\nOutput tokens: '+outputTokens:''),800);
  await units(store,id,md);
  const summary=md.finish(),failures=storedVerification(store,id);
- const evidence=failures.length?'## Failing checks\n'+failures.map(f=>JSON.stringify({command:field(f.command,4096),exitCode:f.exitCode,outputExcerpt:field(f.outputExcerpt,4096),source:f.source})).join('\n')+'\n\n':'';
+ // Each receipt is a single JSON object line, so command text cannot open a Markdown fence.
+ const evidence=failures.length?'## Failing checks\n'+failures.map(f=>JSON.stringify({command:evidenceCommand(f.command),exitCode:f.exitCode,outputExcerpt:field(f.outputExcerpt,4096),source:f.source})).join('\n')+'\n\n':'';
  return {id:'run-'+stable(store,id),kind:'run',repo,runId:stable(store,id),state:final,branch,commit:null,updatedAt:t.updatedAt,body:evidence+summary,summary};
 }
 export function digestFile(d:Digest){const values:Record<string,unknown>={ultracode:1,id:d.id,kind:d.kind,repo:d.repo,project:basename(d.repo),...(d.runId?{runId:d.runId}:{}),state:d.state,branch:d.branch,commit:d.commit,updatedAt:iso(d.updatedAt)};return '---\n'+Object.entries(values).map(([k,v])=>k+': '+JSON.stringify(v)).join('\n')+'\n---\n\n'+d.body;}
