@@ -18,6 +18,10 @@ test('small results are delivered whole and unchanged',()=>fixture(async store=>
  const value={status:'done',summary:'all good'};await new Controller(store,{} as never).prepareDelivery('r',value,'succeeded');
  const delivered=text(store);expect(delivered.endsWith('\n'+canonical(value))).toBe(true);expect(delivered).not.toContain('Result shortened');
 }));
+test('failed workflows include the short in-place retry instruction',()=>fixture(async store=>{
+ await new Controller(store,{} as never).prepareDelivery('r',{error:'failure'},'failed');
+ expect(text(store)).toContain('before the next step. To retry, call ultracode_run with resumeFromRunId set to this run ID; succeeded agents replay.\n');
+}));
 test('large results and repeated failing checks are bounded in the report while inspect keeps everything',()=>fixture(async store=>{
  const checks=Array.from({length:30},(_,i)=>({command:'bun test '+(i%3),exitCode:1,outputExcerpt:'failure '+i+' '+'x'.repeat(3000)}));
  const value={status:'unstable',summary:'needs work',report:'y'.repeat(60000),checks};
