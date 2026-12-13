@@ -48,6 +48,14 @@ Before each milestone is verified, one writer compares the diff with the spec an
 
 Keep the suite green. Report added code and test lines against the budget per area. Exceeding the budget is reported with its reason, never hidden.
 
+## Whole-branch cutting pass
+
+A milestone's cutting pass sees only that milestone's diff. It misses code an earlier milestone needed and a later plan change made obsolete, tests duplicated across milestones, and unrelated fixes picked up along the way.
+
+- When the plan changes materially (a requirement dropped or replaced, or a design replaced), rewrite the brief: what stays, what is superseded and must go, and the current accepted limits. Give the new brief to every later writer, reviewer and fixer, and stop workflows that serve the old design. The new brief governs even while superseded code remains, until the whole-branch cut removes it.
+- Before you hand off a branch that has several milestones or a material plan change, run the cutting pass once over the whole branch diff from its base against the current brief. It replaces the last milestone's cut. Besides the items above, it deletes code, tests and unshipped schema for superseded work, and tests that repeat other tests. It moves unrelated fixes to their own branch and removes one-off scripts. Then rerun the full checks and the last milestone's acceptance checks on the final commit and record the milestone's verification against that commit.
+- Skip it for one milestone with an unchanged plan: that milestone's cut already covered the whole branch.
+
 ## Simplifying existing work
 
 When the user says the code is overcomplicated, agree on the target design first and then rebuild to it. Trimming the current design keeps its assumptions.
