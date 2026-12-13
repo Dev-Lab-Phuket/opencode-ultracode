@@ -52,17 +52,17 @@ async function units(store:Store,id:string,md:Markdown){
  if(follow.length)md.add('## Decisions / follow-ups',follow,1200);
 }
 /** Compact, comparable account of how a run's result was produced. */
-export async function receipt(store:Store,id:string,workspace:string,base:string|null){return store.withRetentionRead(()=>receiptDetails(store,id,workspace,base));}
-async function receiptDetails(store:Store,id:string,workspace:string,base:string|null){
- const archive=archivedRun(store,id);if(archive)return {agents:archive.agents,workflowAttempt:archive.revision,restarts:archive.restartCount,archivedAt:archive.archivedAt,replayAvailable:false,detailsUnavailable:'HISTORY_EXPIRED'};
- let inputTokens=0,outputTokens=0,cost=0,priced=false,succeeded=0,failed=0;
- for(const call of store.calls(id)){if(!call.blob)continue;try{const value=await store.readArtifact({hash:call.blob,bytes:call.bytes!}) as {ok?:boolean;usage?:{inputTokens?:number;outputTokens?:number;cost?:number}|null};if(value.ok)succeeded++;else failed++;const u=value.usage;if(u){inputTokens+=u.inputTokens??0;outputTokens+=u.outputTokens??0;if(typeof u.cost==='number'){cost+=u.cost;priced=true;}}}catch{}}
+export async function receipt(store:Store,id:string){return store.withRetentionRead(()=>receiptDetails(store,id));}
+const usageNumber=(n:unknown):n is number=>typeof n==='number'&&Number.isFinite(n)&&n>=0;
+async function receiptDetails(store:Store,id:string){
+ const archive=archivedRun(store,id);if(archive)return {agents:archive.agents,inputTokens:undefined,outputTokens:undefined,workflowAttempt:archive.revision,restarts:archive.restartCount,archivedAt:archive.archivedAt,replayAvailable:false,detailsUnavailable:'HISTORY_EXPIRED'};
+ let inputTokens:number|undefined,outputTokens:number|undefined,cost=0,succeeded=0,failed=0;
+ const calls=store.calls(id);
+ for(const call of calls){if(!call.blob)continue;try{const value=await store.readArtifact({hash:call.blob,bytes:call.bytes!}) as {ok?:boolean;usage?:{inputTokens?:number;outputTokens?:number;cost?:number}|null};if(value.ok)succeeded++;else failed++;const u=value.usage;if(u){if(usageNumber(u.inputTokens))inputTokens=(inputTokens??0)+u.inputTokens;if(usageNumber(u.outputTokens))outputTokens=(outputTokens??0)+u.outputTokens;if(usageNumber(u.cost))cost+=u.cost;}}catch{}}
  const count=(sql:string)=>(store.db.query(sql).get(id) as {n:number}).n;
- const current=table(store,'proposal_revisions')?(store.db.query('SELECT run_id,revision FROM proposal_revisions WHERE proposal_id=?').get(id) as {run_id:string;revision:number}|null):null;
- let head:string|null=null;try{head=await git(workspace,'rev-parse','HEAD');}catch{}
- return {agents:{total:store.calls(id).length,succeeded,failed},tokens:{input:inputTokens,output:outputTokens},cost:priced?Math.round(cost*10000)/10000:null,workflowAttempt:current?.revision??1,restarts:count("SELECT COUNT(*) AS n FROM run_events WHERE run_id=? AND type='AutoResumed'"),stallRestarts:count("SELECT COUNT(*) AS n FROM run_events WHERE run_id=? AND type='AgentStalled'"),replayedAgents:count("SELECT COUNT(*) AS n FROM run_events WHERE run_id=? AND type='CallReplayed'"),baseCommit:base,headCommit:head};
+ const current=table(store,'proposal_revisions')?(store.db.query('SELECT revision FROM proposal_revisions WHERE proposal_id=?').get(id) as {revision:number}|null):null;
+ return {agents:{total:calls.length,succeeded,failed},inputTokens,outputTokens,...(Number.isFinite(cost)&&cost>0?{providerReportedCost:cost}:{}),workflowAttempt:current?.revision??1,restarts:count("SELECT COUNT(*) AS n FROM run_events WHERE run_id=? AND type='AutoResumed'"),stallRestarts:count("SELECT COUNT(*) AS n FROM run_events WHERE run_id=? AND type='AgentStalled'"),replayedAgents:count("SELECT COUNT(*) AS n FROM run_events WHERE run_id=? AND type='CallReplayed'")};
 }
-async function changes(md:Markdown,repo:string,base:string|undefined,commit:string|null){if(!base||!commit)return;try{const stat=await git(repo,'diff','--stat=120',base+'..'+commit);md.add('## Changes (first 30 files)',stat.split('\n').filter(l=>l.includes('|')).slice(0,30).join('\n'),2400);}catch{/* Git evidence is optional. */}}
 export async function runDigest(store:Store,id:string,state?:string,finalizedAt?:number):Promise<Digest>{return store.withRetentionRead(()=>runDigestDetails(store,id,state,finalizedAt));}
 async function runDigestDetails(store:Store,id:string,state?:string,finalizedAt?:number):Promise<Digest>{
  const archive=archivedRun(store,id);if(archive)return {id:'run-'+archive.stableId,kind:'run',repo:archive.workspace,runId:archive.stableId,state:archive.state,branch:'',commit:null,updatedAt:archive.archivedAt,body:'# '+field(archive.title,160)+'\n\nArchived workflow; detailed history expired. Replay unavailable.\n\n'+field(archive,8000)+'\n'};
@@ -73,11 +73,15 @@ async function runDigestDetails(store:Store,id:string,state?:string,finalizedAt?
  const timing=(validTime(start)?'\nStart: '+iso(start):'')+(validTime(end)?'\nEnd: '+iso(end):'')+(validTime(start)&&validTime(end)&&end>=start?'\nDuration: '+(end-start)+' ms':'');
  md.add('# '+field(title,160),'Project: '+basename(repo)+'\nRun: '+stable(store,id)+'\nWorkflow: '+(snapshot.scriptPath??snapshot.policy?.workflow?.name??'inline workflow')+'\nState: '+final+timing,1000);
  const args=snapshot.args??{};md.add('## Goal',args.goal??args.spec??'',1500);
- const waits=await import('../supervisor/limit-waits');md.add('## Provider limits',{waitCount:waits.limitWaits(store,id).length,waiting:waits.pendingLimitWaits(store,id)},2000);
- const branch=snapshot.policy?.branch??'',commit:string|null=snapshot.baseline?.revision??null;
- md.add('## Git',{branch,base:snapshot.baseline?.revision??null,commit});
- md.add('## Receipt',await receipt(store,id,snapshot.workspace,snapshot.baseline?.revision??null),800);await changes(md,repo,snapshot.baseline?.revision,commit);await units(store,id,md);
- const failures=storedVerification(store,id);const evidence=failures.length?'## Failing checks\n'+failures.map(f=>JSON.stringify({command:f.command,exitCode:f.exitCode,outputExcerpt:field(f.outputExcerpt,4096),source:f.source})).join('\n')+'\n\n':'';return {id:'run-'+stable(store,id),kind:'run',repo,runId:stable(store,id),state:final,branch,commit,updatedAt:t.updatedAt,body:evidence+md.text,summary:md.text};
+ const waits=await import('../supervisor/limit-waits'),waitCount=waits.limitWaits(store,id).length;
+ if(waitCount)md.add('## Provider limits',{waitCount,waiting:waits.pendingLimitWaits(store,id)},2000);
+ const branch=snapshot.policy?.branch??'',base=snapshot.baseline?.revision;
+ if(branch||base)md.add('## Git',{...(branch?{branch}:{}),...(base?{base}:{})});
+ const {inputTokens,outputTokens,...metrics}=await receipt(store,id);
+ // Render only the two validated aggregate counts, without allowlisting token keys in arbitrary payloads.
+ md.add('## Receipt',field(metrics,Infinity)+(usageNumber(inputTokens)?'\nInput tokens: '+inputTokens:'')+(usageNumber(outputTokens)?'\nOutput tokens: '+outputTokens:''),800);
+ await units(store,id,md);
+ const failures=storedVerification(store,id);const evidence=failures.length?'## Failing checks\n'+failures.map(f=>JSON.stringify({command:f.command,exitCode:f.exitCode,outputExcerpt:field(f.outputExcerpt,4096),source:f.source})).join('\n')+'\n\n':'';return {id:'run-'+stable(store,id),kind:'run',repo,runId:stable(store,id),state:final,branch,commit:null,updatedAt:t.updatedAt,body:evidence+md.text,summary:md.text};
 }
 export function digestFile(d:Digest){const values:Record<string,unknown>={ultracode:1,id:d.id,kind:d.kind,repo:d.repo,project:basename(d.repo),...(d.runId?{runId:d.runId}:{}),state:d.state,branch:d.branch,commit:d.commit,updatedAt:iso(d.updatedAt)};return '---\n'+Object.entries(values).map(([k,v])=>k+': '+JSON.stringify(v)).join('\n')+'\n---\n\n'+d.body;}
 /** Frozen completion text is retained for deterministic retries of current-version deliveries. */
