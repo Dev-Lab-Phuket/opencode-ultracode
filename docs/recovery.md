@@ -10,6 +10,8 @@ Continuation identity is tied to the interrupted turn, not the number of service
 
 Tool calls during a restart continuation are authorized against the current unfinished assistant step and its journaled input, not the previous turn’s outcome. If an older host reports an outcome without enough timing evidence to show it belongs to the prior turn, Ultracode still refuses the tool call.
 
+If the final continuation made tool calls and every call was verifiably refused, the attempt fails with `AGENT_TOOLS_REFUSED` rather than succeeding on the agent’s text alone. It is not retried automatically. See [`failOnRefusedTools`](configuration.md#supported-options).
+
 This is not an exactly-once guarantee for external actions: a tool may have applied effects before its result was lost, and detached external work can outlive a native session. The agent must reconcile those effects before repeating actions. The installed-host regression uses a real tool that records an effect before a crash and verifies that continuation does not invoke it again; deterministic model responses do not prove that every model will make the same decision.
 
 Set `resumeInterruptedTools: false` to retain conservative unresolved-tool handling instead of same-session tool recovery. This option does not disable ordinary restart reconstruction.

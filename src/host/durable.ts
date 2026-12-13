@@ -46,6 +46,7 @@ export function recoveryObservation(store:Store,runId:string,p:Prepared,signatur
 /** Install from an approved immutable controller snapshot, never guest metadata. */
 export async function installDurableAdapter(ctx:Context,store:Store,runId:string,autoResume=false,parent?:string,parentDirectory?:string){
  const resumeInterruptedTools=ctx.options.resumeInterruptedTools;if(resumeInterruptedTools!==undefined&&typeof resumeInterruptedTools!=='boolean')throw Error('RESUME_INTERRUPTED_TOOLS_BOOLEAN');
+ const failOnRefusedTools=ctx.options.failOnRefusedTools;if(failOnRefusedTools!==undefined&&typeof failOnRefusedTools!=='boolean')throw Error('FAIL_ON_REFUSED_TOOLS_BOOLEAN');
  const boundary=await installOwnershipBoundary(ctx,store);
  const row=store.get(runId),snapshot=parseJSON(row.snapshot) as unknown as Snapshot;
  if(runIdentity(store,snapshot)!==row.identity)throw Error('SNAPSHOT_CORRUPT');
@@ -65,6 +66,7 @@ export async function installDurableAdapter(ctx:Context,store:Store,runId:string
   hostAgentNames:policy.hostAgentNames as string[]|undefined,configuredRoles:policy.configuredRoles as string[]|undefined,
   autoResume,
   resumeInterruptedTools:resumeInterruptedTools!==false,
+  failOnRefusedTools:failOnRefusedTools!==false,
   limitWaitCount:()=>limitWaits(store,runId).length,
   recoveryObservation:(p,signature,since)=>recoveryObservation(store,runId,p,signature,since),
   continuations:p=>(store.db.query("SELECT payload FROM run_events WHERE run_id=? AND type IN ('RestartContinuation','OutputRepairRequested','LimitContinuation') ORDER BY seq").all(runId) as {payload:string}[]).map(r=>JSON.parse(r.payload)).filter(r=>r.attemptId===p.attemptId).map(r=>({id:String(r.id),text:String(r.text)})),

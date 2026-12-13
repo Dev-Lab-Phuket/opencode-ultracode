@@ -148,6 +148,32 @@ for(const outcome of ['failed','interrupted','succeeded'])test('tool authority a
  }
 });
 
+const refusalPart=(id:string,type:string)=>({type:'tool',id,name:'shell',state:{status:'error',error:{type,message:'Permission denied: shell'}},time:{created:14,completed:15}});
+const answer={id:'final',type:'assistant',content:[{type:'text',text:'done'}],time:{created:16,completed:17}};
+for(const scenario of ['all refused','mixed','no tools','option off','untyped'] as const)test('final turn: '+scenario,async()=>{
+ const refused=refusalPart('call','permission.rejected');
+ const parts=scenario==='no tools'?[]:scenario==='mixed'?[refused,{...refused,id:'ran',state:{status:'completed'}}]:[scenario==='untyped'?refusalPart('call','tool.execution'):refused];
+ const step={id:'tools',type:'assistant',content:parts,time:{created:14,completed:15}};
+ // The older output ran a tool, but that does not count towards the last input.
+ const prior={...step,id:'prior',content:[{...refused,state:{status:'completed'}}]};
+ const f=fixture([user(),prior,user('next','continue'),step,answer,idle()]);f.adapter.repairs=()=>[{id:'next',text:'continue'}];
+ if(scenario==='option off')f.adapter.config.failOnRefusedTools=false;
+ const state=await f.adapter.inspect(f.p);
+ if(scenario==='all refused')expect(state.value).toMatchObject({ok:false,error:{code:'AGENT_TOOLS_REFUSED',message:'All tool calls in the final turn were refused: shell (PERMISSION_REJECTED)',retryable:false}});
+ else expect(state.value).toEqual({ok:true,output:'done',usage:null});
+});
+
+test('a guard refusal is attributed to its exact call in the continuation, not its error text',async()=>{
+ const f=toolAuthority();delete f.session.time.busy;let before:any;
+ const none=async()=>({dispose:async()=>{}});f.adapter.registrations=[];f.adapter.observations=new Map();
+ Object.assign(f.adapter.ctx,{tool:{transform:none,hook:async(name:string,fn:any)=>{if(name==='execute.before')before=fn;return none();}},permission:{hook:none,list:async()=>[]}});f.adapter.ctx.session.hook=none;
+ await f.adapter.hooks();await expect(before({sessionID:'child',messageID:f.active.id,id:'call',tool:'shell',input:{}})).rejects.toThrow('ATTEMPT_TERMINAL');
+ const p=f.binding.prepared;Object.assign(p.spec,{prompt:'task'});f.adapter.bind=async()=>f.binding;
+ f.session.outcome='succeeded';f.session.time.idle=20;Object.assign(f.active,{content:[refusalPart('call','tool.execution')],time:{created:14,completed:15}});f.messages.push(answer,{...idle(),time:{created:20}});
+ expect((await f.adapter.inspect(p)).value).toMatchObject({ok:false,error:{code:'AGENT_TOOLS_REFUSED',message:expect.stringContaining('shell (ATTEMPT_TERMINAL)')}});
+ Object.assign(f.active.content[0]!,{id:'different'});expect((await f.adapter.inspect(p)).value.ok).toBe(true);
+});
+
 test('tool authority does not require new timing fields on an ordinary first turn',async()=>{
  const f=toolAuthority(null);expect(await f.call()).toBe(f.binding);
 });

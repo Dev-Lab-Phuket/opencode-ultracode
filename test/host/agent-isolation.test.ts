@@ -26,7 +26,15 @@ test('isolated parallel writers retain dirty worktrees, clean worktrees keep bra
   const before=await git(host.directory,'worktree','list','--porcelain');const replay=await launch(source,{resumeFromRunId:dirty.id});expect(replay.result).toEqual(dirty.result);expect(await git(host.directory,'worktree','list','--porcelain')).toBe(before);
   provider.setMode('success');
   const clean=await launch('return await agent("clean",{isolation:"worktree"});');expect(clean.isolations[0].state).toBe('removed');expect(await Bun.file(join(clean.isolations[0].workspace,'same.txt')).exists()).toBe(false);expect(await git(host.directory,'rev-parse',clean.isolations[0].branch)).toBe(await git(host.directory,'rev-parse','HEAD'));
-  provider.setTool('shell',{command:'git push origin HEAD',description:'attempt forbidden push'});const pushed=await launch('return await agent("try push",{isolation:"worktree"});');const transcript:any=unwrap(await host.request('GET','/api/session/'+pushed.agents[0].sessionID+'/context'));const pushTool=transcript.flatMap((m:any)=>m.content??[]).find((c:any)=>c.type==='tool'&&c.name==='shell');expect(pushTool.state.status).toBe('error');expect(JSON.stringify(pushTool)).not.toContain('Could not read from remote repository');
+  provider.setTool('shell',{command:'touch guard-ran.txt; git push origin HEAD',description:'attempt forbidden push'});
+  const pushed=await launch('return await agent("try push",{isolation:"worktree"});');
+  const transcript:any=unwrap(await host.request('GET','/api/session/'+pushed.agents[0].sessionID+'/context'));
+  const pushTool=transcript.flatMap((m:any)=>m.content??[]).find((c:any)=>c.type==='tool'&&c.name==='shell');
+  expect(pushTool.state.status).toBe('error');expect(pushTool.executed).not.toBe(true);
+  expect(pushed.result).toBeNull();
+  expect(pushed.agents[0].attempts.at(-1).error).toMatchObject({code:'AGENT_TOOLS_REFUSED',message:expect.stringMatching(/shell \((PERMISSION_REJECTED|ISOLATION_PUSH_PROHIBITED)\)/)});
+  expect(pushed.isolations[0].state).toBe('removed');
+  expect(await Bun.file(join(pushed.isolations[0].workspace,'guard-ran.txt')).exists()).toBe(false);
   provider.setMode('hold');const other=unwrap(await host.request('POST','/api/session',{agent:'build',model:{providerID:'control-fixture',id:'fixture'},location:{directory:host.directory},permissions:[{action:'*',resource:'*',effect:'allow'}]}));
   await invoke({source:'return await agent("one",{isolation:"worktree"});'});await host.request('POST','/api/rpc/ultracode.control.fixture/invoke',{input:{origin:other.id,tool:'ultracode_run',request:{source:'return await agent("two",{isolation:"worktree"});'}}});
   const running:any[]=[];for(const id of [origin.id,other.id]){let r:any;for(let i=0;i<300;i++){const s:any=await host.request('POST','/api/rpc/ultracode.view.v1/snapshot',{input:{sessionID:id}});r=s.output.runs[0];if(r?.isolations?.length&&r.agents[0]?.sessionID)break;await Bun.sleep(30);}running.push(r);}
