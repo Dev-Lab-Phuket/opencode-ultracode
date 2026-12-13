@@ -12,13 +12,13 @@ Launch one when work splits into concurrent parts, needs independent review, or 
 
 ## Checkpoints and lead ownership
 
-Every completion is a checkpoint, not a new request or final answer. Read results, evidence, deviations, problem reports and remaining work. You own the judgment calls (scope, deferrals, accepted limits, which findings to fix, whether evidence suffices); agents gather evidence and propose fixes. Workflows never ask questions: continue with answers in args, `resumeFromRunId` or the next workflow. Fix the cause of reported problems before retrying.
+Every completion is a checkpoint, not a new request or final answer. Read results, evidence, deviations, problem reports and remaining work. Agents gather evidence and propose fixes; you decide scope, deferrals, accepted limits, fixes and whether evidence suffices. Workflows never ask questions: pass answers in args, `resumeFromRunId` or the next workflow. Fix reported problems before retrying.
 
 There is no fixed retry count between workflows. Relaunch targeted fixes only while each attempt makes progress (fewer regressions or a new root cause). Retry failed or stopped runs in place via `resumeFromRunId` alone (or an edited `scriptPath`): succeeded agents replay, so a retry pays only for unfinished work. Baseline failures never block or consume retries. Ask only for credentials, unauthorized external or irreversible effects, or irreconcilable spec contradictions. Never fabricate checks.
 
 ## Proportionate code
 
-Before feature work read [proportionate code](references/proportionate-code.md); write its brief (house style, accepted limits, size budget) and quote it to every agent: without accepted limits every finding becomes code. Fix critical/high findings with a concrete, plausible trigger. For medium/low prefer safe refusal, an existing downstream check, or a documented known limit; return them deferred. Before a fix adds a protocol, locking or multiplied I/O, seek a simpler boundary invariant or record the limit. Spec constraints and accepted limits outrank reviewers; reviewers and review tools advise, never gate. Never add unrequested crash-recovery machinery. feature-factory repairs every confirmed finding, so put the brief in its PRD. Run a cutting pass before verifying a milestone. When a brief contradicts the code or itself, rewrite the brief from current code; appended corrections leave agents two versions.
+Before feature work read [proportionate code](references/proportionate-code.md); write its brief (house style, accepted limits, size budget) and quote it to every agent: without accepted limits every finding becomes code. Fix critical/high findings with a concrete, plausible trigger. For medium/low prefer safe refusal, an existing downstream check, or a documented known limit; return them deferred. Before a fix adds a protocol, locking or multiplied I/O, seek a simpler boundary invariant or record the limit. Spec constraints and accepted limits outrank reviewers; reviewers and review tools advise, never gate. Never add unrequested crash-recovery machinery. feature-factory repairs every confirmed finding, so put the brief in its PRD. Run a cutting pass before verifying a milestone. After a material plan change, rewrite the brief (what stays, what goes, accepted limits); before handing off a branch with several milestones or a plan change, run one cutting pass over the whole branch against it. When a brief contradicts the code or itself, rewrite the brief from current code; appended corrections leave agents two versions.
 
 ## Authoring contract
 
@@ -32,13 +32,13 @@ Before feature work read [proportionate code](references/proportionate-code.md);
 
 ## Library conventions
 
-- Consume args as structured data, never JSON.parse(args) or regex-parsed prose. Read defensively `(args && args.paths) || []`; missing input returns `{error:"Usage: ..."}` early. Destructive apply/fix defaults false.
-- Define schemas as top-level consts; every cross-agent boundary gets one. Use enums for branch-driving values; ask for checkable evidence (file:line, command, quote), not free-form reasoning.
-- Fresh-context prompts include the task, charter + anti-charter (with sibling ownership), needed upstream JSON, read-only rules for investigation and honesty valves: empty is valid, could-not-run beats simulation, red beats fake green. State each rule plainly with its reason; capitals and "IMPORTANT" add cost, not care. If results look shallow, raise `effort` before adding rules.
+- Read structured args, never JSON.parse(args) or regex-parsed prose. Use `(args && args.paths) || []`; return `{error:"Usage: ..."}` early for missing input. Destructive apply/fix defaults false.
+- Use top-level const schemas at every cross-agent boundary. Use enums for branch decisions and ask for evidence (file:line, command, quote), not free-form reasoning.
+- In fresh prompts give the task, charter + anti-charter (sibling ownership), needed upstream JSON, read-only investigation rules and honesty valves: empty is valid, report skipped or failed checks honestly. Explain rules plainly, without emphasis. For shallow results, raise `effort` before adding rules.
 - Defend every barrier (dedupe, ranking, judging, joins, global verification); otherwise pipeline. Return status, evidence, deviations, deferred items and stop reason; log caps and return dropped work. Every failing check returns a receipt `{command,exitCode,outputExcerpt}` (nonzero integer exitCode) in final JSON, never prose alone. Null never means success.
 - Judgment in agents, mechanics (counts, dedupe, votes) in code. Low effort for inventory; high for skeptics, judges and diagnosis; otherwise inherit. Effort accepts low/medium/high/xhigh/max subject to role/host policy; omit model overrides.
 - Roles are model tiers only, not behaviours: `agentType:"reader"`, `"reviewer"`, `"verifier"`, `"writer"` select models; default writer. All have shell and edit access, so state read-only rules or rely on user role denies. Use verifier for checks with a do-not-edit charter. All roles deny delegation, questions, automations, Ultracode tools and `git push`. Agents see elapsed time and can report problems.
-- Disjoint concurrent edits share one tree; use `isolation:"worktree"` only for overlapping edits. Funnel destructive edits through one writer, then run global checks.
+- Share a tree for disjoint edits; use `isolation:"worktree"` only for overlap. Use one writer for destructive edits, then run global checks.
 
 ## Pattern selection
 
