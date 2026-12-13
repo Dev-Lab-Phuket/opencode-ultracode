@@ -24,7 +24,12 @@ async function git(cwd:string,...args:string[]){return (await exec('git',['-c','
 export async function digestRepo(workspace:string){try{return dirname(await git(workspace,'rev-parse','--path-format=absolute','--git-common-dir'));}catch{return resolve(workspace);}}
 function table(store:Store,name:string){return !!store.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);}
 function stable(store:Store,id:string){if(!table(store,'proposal_revisions'))return id;return (store.db.query('SELECT run_id FROM proposal_revisions WHERE proposal_id=?').get(id) as {run_id:string}|null)?.run_id??id;}
-function times(store:Store,id:string){if(table(store,'view_times')){const t=store.db.query('SELECT created_at,updated_at FROM view_times WHERE run_id=?').get(id) as {created_at:number;updated_at:number}|null;if(t)return t;}return {created_at:0,updated_at:0};}
+function times(store:Store,id:string,finalizedAt?:number){
+ const view=table(store,'view_times')?store.db.query('SELECT created_at,updated_at FROM view_times WHERE run_id=?').get(id) as {created_at:number;updated_at:number}|null:null;
+ const settled=store.db.query('SELECT settled_at FROM retention_runs WHERE run_id=?').get(id) as {settled_at:number|null}|null;
+ return {start:view?.created_at,end:settled?.settled_at??finalizedAt,updatedAt:view?.updated_at??0};
+}
+const validTime=(n:number|undefined):n is number=>n!==undefined&&n>0&&Number.isFinite(new Date(n).getTime());
 async function units(store:Store,id:string,md:Markdown){
  const follow:string[]=[];
  for(const call of store.calls(id)){
@@ -58,19 +63,21 @@ async function receiptDetails(store:Store,id:string,workspace:string,base:string
  return {agents:{total:store.calls(id).length,succeeded,failed},tokens:{input:inputTokens,output:outputTokens},cost:priced?Math.round(cost*10000)/10000:null,workflowAttempt:current?.revision??1,restarts:count("SELECT COUNT(*) AS n FROM run_events WHERE run_id=? AND type='AutoResumed'"),stallRestarts:count("SELECT COUNT(*) AS n FROM run_events WHERE run_id=? AND type='AgentStalled'"),replayedAgents:count("SELECT COUNT(*) AS n FROM run_events WHERE run_id=? AND type='CallReplayed'"),baseCommit:base,headCommit:head};
 }
 async function changes(md:Markdown,repo:string,base:string|undefined,commit:string|null){if(!base||!commit)return;try{const stat=await git(repo,'diff','--stat=120',base+'..'+commit);md.add('## Changes (first 30 files)',stat.split('\n').filter(l=>l.includes('|')).slice(0,30).join('\n'),2400);}catch{/* Git evidence is optional. */}}
-export async function runDigest(store:Store,id:string,state?:string):Promise<Digest>{return store.withRetentionRead(()=>runDigestDetails(store,id,state));}
-async function runDigestDetails(store:Store,id:string,state?:string):Promise<Digest>{
+export async function runDigest(store:Store,id:string,state?:string,finalizedAt?:number):Promise<Digest>{return store.withRetentionRead(()=>runDigestDetails(store,id,state,finalizedAt));}
+async function runDigestDetails(store:Store,id:string,state?:string,finalizedAt?:number):Promise<Digest>{
  const archive=archivedRun(store,id);if(archive)return {id:'run-'+archive.stableId,kind:'run',repo:archive.workspace,runId:archive.stableId,state:archive.state,branch:'',commit:null,updatedAt:archive.archivedAt,body:'# '+field(archive.title,160)+'\n\nArchived workflow; detailed history expired. Replay unavailable.\n\n'+field(archive,8000)+'\n'};
- const row=store.get(id),snapshot=JSON.parse(row.snapshot),repo=await digestRepo(snapshot.workspace),t=times(store,id),md=new Markdown();
+ const row=store.get(id),snapshot=JSON.parse(row.snapshot),repo=await digestRepo(snapshot.workspace),t=times(store,id,finalizedAt),md=new Markdown();
  const events=store.db.query("SELECT payload FROM run_events WHERE run_id=? AND type='WorkflowTitled' ORDER BY seq DESC LIMIT 1").get(id) as {payload:string}|null;
  const title=events?JSON.parse(events.payload).title:'Workflow';const final=state??row.state;
- md.add('# '+field(title,160),'Project: '+basename(repo)+'\nRun: '+stable(store,id)+'\nWorkflow: '+(snapshot.scriptPath??snapshot.policy?.workflow?.name??'inline workflow')+'\nState: '+final+'\nStart: '+iso(t.created_at)+'\nEnd: '+iso(t.updated_at)+'\nDuration: '+Math.max(0,t.updated_at-t.created_at)+' ms',1000);
+ const {start,end}=t;
+ const timing=(validTime(start)?'\nStart: '+iso(start):'')+(validTime(end)?'\nEnd: '+iso(end):'')+(validTime(start)&&validTime(end)&&end>=start?'\nDuration: '+(end-start)+' ms':'');
+ md.add('# '+field(title,160),'Project: '+basename(repo)+'\nRun: '+stable(store,id)+'\nWorkflow: '+(snapshot.scriptPath??snapshot.policy?.workflow?.name??'inline workflow')+'\nState: '+final+timing,1000);
  const args=snapshot.args??{};md.add('## Goal',args.goal??args.spec??'',1500);
  const waits=await import('../supervisor/limit-waits');md.add('## Provider limits',{waitCount:waits.limitWaits(store,id).length,waiting:waits.pendingLimitWaits(store,id)},2000);
  const branch=snapshot.policy?.branch??'',commit:string|null=snapshot.baseline?.revision??null;
  md.add('## Git',{branch,base:snapshot.baseline?.revision??null,commit});
  md.add('## Receipt',await receipt(store,id,snapshot.workspace,snapshot.baseline?.revision??null),800);await changes(md,repo,snapshot.baseline?.revision,commit);await units(store,id,md);
- const failures=storedVerification(store,id);const evidence=failures.length?'## Failing checks\n'+failures.map(f=>JSON.stringify({command:f.command,exitCode:f.exitCode,outputExcerpt:field(f.outputExcerpt,4096),source:f.source})).join('\n')+'\n\n':'';return {id:'run-'+stable(store,id),kind:'run',repo,runId:stable(store,id),state:final,branch,commit,updatedAt:t.updated_at,body:evidence+md.text,summary:md.text};
+ const failures=storedVerification(store,id);const evidence=failures.length?'## Failing checks\n'+failures.map(f=>JSON.stringify({command:f.command,exitCode:f.exitCode,outputExcerpt:field(f.outputExcerpt,4096),source:f.source})).join('\n')+'\n\n':'';return {id:'run-'+stable(store,id),kind:'run',repo,runId:stable(store,id),state:final,branch,commit,updatedAt:t.updatedAt,body:evidence+md.text,summary:md.text};
 }
 export function digestFile(d:Digest){const values:Record<string,unknown>={ultracode:1,id:d.id,kind:d.kind,repo:d.repo,project:basename(d.repo),...(d.runId?{runId:d.runId}:{}),state:d.state,branch:d.branch,commit:d.commit,updatedAt:iso(d.updatedAt)};return '---\n'+Object.entries(values).map(([k,v])=>k+': '+JSON.stringify(v)).join('\n')+'\n---\n\n'+d.body;}
 /** Frozen completion text is retained for deterministic retries of current-version deliveries. */

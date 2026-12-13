@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {Store} from '../../src/storage/store';
 import {Controller} from '../../src/supervisor/controller';
 import {ControlService} from '../../src/control/service';
-import {deliveryText,flushDigests} from '../../src/storage/digests';
+import {deliveryText,flushDigests,runDigest} from '../../src/storage/digests';
 import {completionResultChars,failingChecks,promptNotice,promptWarningChars,resultPreview} from '../../src/storage/completion';
 import {canonical} from '../../src/contracts/json';
 async function fixture(fn:(store:Store)=>Promise<void>){
@@ -17,6 +17,21 @@ const text=(store:Store)=>{const row=store.db.query('SELECT id FROM completion_d
 test('small results are delivered whole and unchanged',()=>fixture(async store=>{
  const value={status:'done',summary:'all good'};await new Controller(store,{} as never).prepareDelivery('r',value,'succeeded');
  const delivered=text(store);expect(delivered.endsWith('\n'+canonical(value))).toBe(true);expect(delivered).not.toContain('Result shortened');
+}));
+test('completion timing measures a real run and ignores the last view refresh',()=>fixture(async store=>{
+ const root=store.project;let finalized=0;
+ const service=new ControlService(store,{
+  async propose(c){const id=await c.propose({source:'return await agent("measure",{agentType:"reader"});',args:null,workspace:root,origin:'lead',policy:{},models:{reader:'fake'},baseline:null});return {id,identity:store.get(id).identity,baseline:null};},
+  async adapter(){return {async create(){return {result:(async()=>{await Bun.sleep(40);finalized=Date.now();return {ok:true as const,output:'done',usage:null};})(),async interrupt(){return 'confirmed' as const;}};},async reconcile(){return {status:'unknown' as const};},async interruptPrepared(){return 'confirmed' as const;}};},
+  delivery(){return {async send(){},async inspect(){return 'accepted';}};},async baseline(){return null;}});
+ await service.run({source:'return 1;',origin:'lead'});const run=service.runs().find(r=>r.id!=='r')!;const id=run.physicalId;await service.wait(id);
+ const timing=store.db.query('SELECT v.created_at,r.settled_at FROM view_times v JOIN retention_runs r USING(run_id) WHERE run_id=?').get(id) as {created_at:number;settled_at:number};
+ const delivered=(store.db.query('SELECT t.text FROM delivery_texts t JOIN completion_deliveries d ON d.id=t.id WHERE d.run_id=?').get(id) as {text:string}).text;
+ const end=Date.parse(delivered.match(/^End: (.+)$/m)![1]!);expect(end).toBeGreaterThanOrEqual(finalized);expect(end).toBeLessThanOrEqual(timing.settled_at);expect(end-timing.created_at).toBeGreaterThanOrEqual(30);
+ expect(delivered).toContain('Start: '+new Date(timing.created_at).toISOString());expect(delivered).toContain('Duration: '+(end-timing.created_at)+' ms');
+ store.db.query('UPDATE view_times SET updated_at=? WHERE run_id=?').run(timing.settled_at+10000,id);
+ expect((await runDigest(store,id)).body).toContain('End: '+new Date(timing.settled_at).toISOString()+'\nDuration: '+(timing.settled_at-timing.created_at)+' ms');
+ expect((await runDigest(store,'r')).body).not.toMatch(/^(Start|End|Duration):/m);
 }));
 test('failed workflows include the short in-place retry instruction',()=>fixture(async store=>{
  await new Controller(store,{} as never).prepareDelivery('r',{error:'failure'},'failed');
