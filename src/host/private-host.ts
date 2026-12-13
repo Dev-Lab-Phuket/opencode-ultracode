@@ -97,7 +97,10 @@ export class PrivateHost {
   }
   async request(method: string, path: string, body?: unknown, directory=this.directory): Promise<unknown> {
     const response = await this.response(method, path, body, directory);
-    if (!response.ok) throw new Error(method + " " + path + " returned " + response.status);
+    if (!response.ok) {
+      const excerpt = (await response.text().catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 500);
+      throw new Error(method + " " + path + " returned " + response.status + (excerpt ? ": " + excerpt : ""));
+    }
     const text = await response.text();
     return text ? JSON.parse(text) : undefined;
   }

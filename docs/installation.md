@@ -37,6 +37,8 @@ Registry or cache access may be needed. Verification never modifies OpenCode con
 
 OpenCode loads the server plugin and terminal sidebar from the same entry. See the [README quickstart](../README.md#install) for where to register the plugin. Use `/reload` if needed when no important workflows are running.
 
+Changing the plugin entry in the OpenCode configuration reloads the plugin, so any running workflows go through restart recovery. Install or upgrade while no workflows are running to avoid this.
+
 The package entry point, `server.ts`, loads the bundle at `dist/server/server.js`. Bundling keeps OpenCode from watching every source module separately. The build and `prepack` regenerate the bundle. The package keeps `src` for provenance checks and native rebuilds.
 
 The packaged skill registers automatically when supported; no manual skill copy is required. Missing required APIs fail explicitly; optional omissions warn. Co-installed plugins need no trust allowlist. Omitted role models use the initiating session model. Launch is automatic unless native launch permissions ask or deny. See [configuration](configuration.md) and [compatibility](compatibility.md).
