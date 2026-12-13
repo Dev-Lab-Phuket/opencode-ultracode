@@ -15,10 +15,19 @@ const terminal=new Set(['succeeded','failed','stopped','blocked']);
 export interface Digest {id:string;kind:'run';repo:string;runId?:string;state:string;branch:string;commit:string|null;updatedAt:number;body:string;summary?:string}
 const iso=(n:number)=>new Date(n).toISOString();
 // Render plain text only: a field can never open a Markdown code fence.
-export function field(value:unknown,limit=600):string{return Array.from(String(typeof value==='string'?redactDigest(value):JSON.stringify(redactDigest(value))??'')).map(c=>c.charCodeAt(0)<32?(c==='\n'?c:' '):c).join('').replace(/\x60/g,"'").replace(/~/g,'-').slice(0,limit);}
+function cleanField(value:unknown):string{return Array.from(String(typeof value==='string'?redactDigest(value):JSON.stringify(redactDigest(value))??'')).map(c=>c.charCodeAt(0)<32?(c==='\n'?c:' '):c).join('').replace(/\x60/g,"'").replace(/~/g,'-');}
+export function field(value:unknown,limit=600):string{return cleanField(value).slice(0,limit);}
+const summaryLimit=8500,omission='Report detail omitted; use ultracode_control inspect for the full result.\n\n';
 class Markdown {
- text='';
- add(title:string,value:unknown,limit=600){const text=field(value,limit);if(!text)return;const section=title+'\n'+text+'\n\n';if(this.text.length+section.length<=8500)this.text+=section;}
+ private length=0;
+ private sections:string[]=[];
+ private omitted=false;
+ clip(value:unknown,limit:number){const text=cleanField(value);if(text.length>limit)this.omitted=true;return text.slice(0,limit);}
+ add(title:string,value:unknown,limit=600){const text=this.clip(value,limit);if(!text)return;const section=title+'\n'+text+'\n\n';if(this.length+section.length>summaryLimit){this.omitted=true;return;}this.sections.push(section);this.length+=section.length;}
+ finish(){
+  if(this.omitted)while(this.length+omission.length>summaryLimit)this.length-=this.sections.pop()!.length;
+  return this.sections.join('')+(this.omitted?omission:'');
+ }
 }
 async function git(cwd:string,...args:string[]){return (await exec('git',['-c','core.hooksPath=/dev/null',...args],{cwd,timeout:2000,maxBuffer:65536,encoding:'utf8',env:{...process.env,GIT_TERMINAL_PROMPT:'0'}})).stdout.trim();}
 export async function digestRepo(workspace:string){try{return dirname(await git(workspace,'rev-parse','--path-format=absolute','--git-common-dir'));}catch{return resolve(workspace);}}
@@ -30,25 +39,27 @@ function times(store:Store,id:string,finalizedAt?:number){
  return {start:view?.created_at,end:settled?.settled_at??finalizedAt,updatedAt:view?.updated_at??0};
 }
 const validTime=(n:number|undefined):n is number=>n!==undefined&&n>0&&Number.isFinite(new Date(n).getTime());
+function warnings(store:Store,id:string,md:Markdown){
+ const events=store.db.query("SELECT type,payload FROM run_events WHERE run_id=? AND type IN ('RunSettled','ServiceBlocked','WorkspaceChangeWarning') ORDER BY seq").all(id) as {type:string;payload:string}[];
+ for(const e of events){const p=JSON.parse(e.payload);if(p.error||p.message)md.add(e.type==='WorkspaceChangeWarning'?'## Workspace changes':'## Errors / blockers',p.error??p.message,1000);}
+}
 async function units(store:Store,id:string,md:Markdown){
  const follow:string[]=[];
  for(const call of store.calls(id)){
   const spec=JSON.parse(call.spec);const attempts=(store.db.query('SELECT COUNT(*) AS n FROM attempts WHERE run_id=? AND ordinal=?').get(id,call.ordinal) as {n:number}).n;
   // A durable call with no physical attempt only replayed; it adds no new Unit work.
   if(!attempts)continue;
-  md.add('### '+field(spec.label,160),{role:spec.role,agent:spec.agent??spec.role,state:call.state,attempts},400);
+  md.add('### '+md.clip(spec.label,160),{role:spec.role,agent:spec.agent??spec.role,state:call.state,attempts},400);
   const stalls=store.db.query("SELECT payload FROM run_events WHERE run_id=? AND type='AgentStalled' AND json_extract(payload,'$.ordinal')=? ORDER BY seq").all(id,call.ordinal) as {payload:string}[];
   if(stalls.length)md.add('Stall restarts',stalls.map(e=>{const p=JSON.parse(e.payload);return {attempt:p.attempt,reason:p.reason};}),1200);
   if(call.blob)try{const result=await store.readArtifact({hash:call.blob,bytes:call.bytes!}) as {output?:unknown;error?:{code:string;message:string}};const output=result.output;
    if(result.error)md.add('Error', {code:result.error.code,message:result.error.message});
    if(output!==undefined){const keys=['summary','verdict','findings','blocker','decisions'];const selected=output&&typeof output==='object'?Object.fromEntries(keys.filter(k=>k in (output as object)).map(k=>[k,(output as Record<string,unknown>)[k]])):{};
     md.add('Output',Object.keys(selected).length?selected:output,600);
-    if('decisions' in selected)follow.push(field(selected.decisions));
+    if('decisions' in selected)follow.push(md.clip(selected.decisions,600));
    }
   }catch{}
  }
- const events=store.db.query("SELECT type,payload FROM run_events WHERE run_id=? AND type IN ('RunSettled','ServiceBlocked','WorkspaceChangeWarning') ORDER BY seq").all(id) as {type:string;payload:string}[];
- for(const e of events){const p=JSON.parse(e.payload);if(p.error||p.message)md.add(e.type==='WorkspaceChangeWarning'?'## Workspace changes':'## Errors / blockers',p.error??p.message,1000);}
  if(follow.length)md.add('## Decisions / follow-ups',follow,1200);
 }
 /** Compact, comparable account of how a run's result was produced. */
@@ -71,7 +82,8 @@ async function runDigestDetails(store:Store,id:string,state?:string,finalizedAt?
  const title=events?JSON.parse(events.payload).title:'Workflow';const final=state??row.state;
  const {start,end}=t;
  const timing=(validTime(start)?'\nStart: '+iso(start):'')+(validTime(end)?'\nEnd: '+iso(end):'')+(validTime(start)&&validTime(end)&&end>=start?'\nDuration: '+(end-start)+' ms':'');
- md.add('# '+field(title,160),'Project: '+basename(repo)+'\nRun: '+stable(store,id)+'\nWorkflow: '+(snapshot.scriptPath??snapshot.policy?.workflow?.name??'inline workflow')+'\nState: '+final+timing,1000);
+ md.add('# '+md.clip(title,160),'Project: '+basename(repo)+'\nRun: '+stable(store,id)+'\nWorkflow: '+(snapshot.scriptPath??snapshot.policy?.workflow?.name??'inline workflow')+'\nState: '+final+timing,1000);
+ warnings(store,id,md);
  const args=snapshot.args??{};md.add('## Goal',args.goal??args.spec??'',1500);
  const waits=await import('../supervisor/limit-waits'),waitCount=waits.limitWaits(store,id).length;
  if(waitCount)md.add('## Provider limits',{waitCount,waiting:waits.pendingLimitWaits(store,id)},2000);
@@ -81,7 +93,9 @@ async function runDigestDetails(store:Store,id:string,state?:string,finalizedAt?
  // Render only the two validated aggregate counts, without allowlisting token keys in arbitrary payloads.
  md.add('## Receipt',field(metrics,Infinity)+(usageNumber(inputTokens)?'\nInput tokens: '+inputTokens:'')+(usageNumber(outputTokens)?'\nOutput tokens: '+outputTokens:''),800);
  await units(store,id,md);
- const failures=storedVerification(store,id);const evidence=failures.length?'## Failing checks\n'+failures.map(f=>JSON.stringify({command:f.command,exitCode:f.exitCode,outputExcerpt:field(f.outputExcerpt,4096),source:f.source})).join('\n')+'\n\n':'';return {id:'run-'+stable(store,id),kind:'run',repo,runId:stable(store,id),state:final,branch,commit:null,updatedAt:t.updatedAt,body:evidence+md.text,summary:md.text};
+ const summary=md.finish(),failures=storedVerification(store,id);
+ const evidence=failures.length?'## Failing checks\n'+failures.map(f=>JSON.stringify({command:f.command,exitCode:f.exitCode,outputExcerpt:field(f.outputExcerpt,4096),source:f.source})).join('\n')+'\n\n':'';
+ return {id:'run-'+stable(store,id),kind:'run',repo,runId:stable(store,id),state:final,branch,commit:null,updatedAt:t.updatedAt,body:evidence+summary,summary};
 }
 export function digestFile(d:Digest){const values:Record<string,unknown>={ultracode:1,id:d.id,kind:d.kind,repo:d.repo,project:basename(d.repo),...(d.runId?{runId:d.runId}:{}),state:d.state,branch:d.branch,commit:d.commit,updatedAt:iso(d.updatedAt)};return '---\n'+Object.entries(values).map(([k,v])=>k+': '+JSON.stringify(v)).join('\n')+'\n---\n\n'+d.body;}
 /** Frozen completion text is retained for deterministic retries of current-version deliveries. */

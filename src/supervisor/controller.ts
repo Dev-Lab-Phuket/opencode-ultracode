@@ -307,7 +307,8 @@ export class Controller {
   // Failed checks still settle the milestone (unstable); only an unrecordable envelope leaves it awaiting verification.
   const rejection=envelope?roadmapRejection(this.store,run,completionVerification(returned)):'';
   const agentFailure=await this.agentFailureNotice(id);
-  const text=rejection+agentFailure+failingChecks(failures)+problemNotice(storedProblems(this.store,id))+(digest.summary??digest.body)+promptNotice(this.promptSizes(id),this.store.promptWarningChars)+(origin?roadmapCheckpoint(this.store,origin,{runId:run,succeeded:state==='succeeded',verified:envelope&&!unrecordable(rejection)}):'')+completionText(preview.text,note,digest.state!=='succeeded'||!!agentFailure);
+  const checkpoint=origin?roadmapCheckpoint(this.store,origin,{runId:run,succeeded:state==='succeeded',verified:envelope&&!unrecordable(rejection)}):'';
+  const text=rejection+agentFailure+failingChecks(failures)+problemNotice(storedProblems(this.store,id))+checkpoint+(digest.summary??digest.body)+promptNotice(this.promptSizes(id),this.store.promptWarningChars)+completionText(preview.text,note,digest.state!=='succeeded'||!!agentFailure);
   this.store.transaction(()=>{this.store.reference(id,ref);this.store.db.query('INSERT INTO completion_deliveries VALUES(?,?,?,?,?)').run(deliveryId,id,'prepared',ref.hash,ref.bytes);rememberDelivery(this.store,deliveryId,text);this.store.event(id,'NotificationPrepared',{deliveryId,...ref});});this.fault('after-outbox');return deliveryId;
  }
  async deliver(id:string,sink:Delivery):Promise<void>{

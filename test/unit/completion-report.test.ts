@@ -16,7 +16,18 @@ async function fixture(fn:(store:Store)=>Promise<void>){
 const text=(store:Store)=>{const row=store.db.query('SELECT id FROM completion_deliveries WHERE run_id=?').get('r') as {id:string};return deliveryText(store,row.id)!;};
 test('small results are delivered whole and unchanged',()=>fixture(async store=>{
  const value={status:'done',summary:'all good'};await new Controller(store,{} as never).prepareDelivery('r',value,'succeeded');
- const delivered=text(store);expect(delivered.endsWith('\n'+canonical(value))).toBe(true);expect(delivered).not.toContain('Result shortened');
+ const delivered=text(store);expect(delivered.endsWith('\n'+canonical(value))).toBe(true);expect(delivered).not.toContain('Result shortened');expect(delivered).not.toContain('Report detail omitted');
+}));
+test('delivery discloses clipped fields and cap drops once, with critical warnings before optional detail',()=>fixture(async store=>{
+ const omitted='Report detail omitted; use ultracode_control inspect for the full result.';
+ const row=JSON.parse(store.get('r').snapshot);row.args.goal='x'.repeat(1600);store.db.query('UPDATE runs SET snapshot=? WHERE id=?').run(JSON.stringify(row),'r');
+ expect((await runDigest(store,'r')).summary).toContain(omitted);
+ row.args.goal='short goal';store.db.query('UPDATE runs SET snapshot=? WHERE id=?').run(JSON.stringify(row),'r');
+ const common=await store.artifact('r',{ok:true,output:'x'.repeat(570)}),last=await store.artifact('r',{ok:true,output:'last optional output '+ 'y'.repeat(540)});
+ store.transaction(()=>{for(let i=1;i<=15;i++){const ref=i===15?last:common;store.db.query("INSERT INTO host_calls VALUES('r',?,?,?,?,'s','i','released',?,?,NULL,1)").run(i,'h'+i,JSON.stringify({label:'detail-'+i,role:'reader'}),'a'+i,ref.hash,ref.bytes);store.db.query("INSERT INTO attempts VALUES(?,'r',?,'s','i','released',1,1)").run('a'+i,i);}store.event('r','WorkspaceChangeWarning',{message:'Inspect partially applied changes'});});
+ await new Controller(store,{} as never).prepareDelivery('r',{ok:true},'succeeded');const report=text(store),digest=await runDigest(store,'r');
+ expect(report.split(omitted)).toHaveLength(2);expect(digest.summary!.length).toBeLessThanOrEqual(8500);expect(report).not.toContain('last optional output');
+ expect(report).toContain('Inspect partially applied changes');expect(report.indexOf('Inspect partially applied changes')).toBeLessThan(report.indexOf('### detail-1'));
 }));
 test('completion timing measures a real run and ignores the last view refresh',()=>fixture(async store=>{
  const root=store.project;let finalized=0;
