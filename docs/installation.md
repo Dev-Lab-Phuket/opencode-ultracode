@@ -4,7 +4,9 @@ Ultracode runs only on macOS on Apple Silicon. Linux and Windows are not support
 
 ## Build and package
 
-There is no npm package or GitHub release archive yet. Clone the repository and build the package:
+For a prebuilt package, download the versioned `.tgz` asset from [GitHub Releases](https://github.com/Dev-Lab-Phuket/opencode-ultracode/releases) and continue to [Install a packed artifact](#install-a-packed-artifact). GitHub's automatic source archives omit the compiled runtime.
+
+To build the package yourself:
 
 ```sh
 git clone https://github.com/Dev-Lab-Phuket/opencode-ultracode.git

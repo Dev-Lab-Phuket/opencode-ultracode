@@ -73,7 +73,7 @@ export interface NativeRun {
  ownsSession(sessionID:string):boolean;
  authorizeSession?(sessionID:string,guard:()=>Promise<void>):()=>void;
 }
-interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
+interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;admission?:Promise<boolean>;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
 export class OpenCodeAdapter implements DurableAdapter {
  private bindings=new Map<string,Binding>();
  private registrations:{dispose():Promise<void>}[]=[];
@@ -201,6 +201,9 @@ export class OpenCodeAdapter implements DurableAdapter {
    const b=await this.guard(event.sessionID);if(!b||![b.prepared.inputId,...this.repairs(b.prepared).map(r=>r.id)].includes(event.messageID)){this.revoked.add(event.sessionID);await this.ctx.session.interrupt({sessionID:event.sessionID});throw new Tool.Error({message:'EXCLUSIVE_INPUT_REQUIRED'});}
   }));
   this.registrations.push(await this.ctx.session.hook('context',async event=>{
+   // A fast host can request context before prompt() returns the canonical input.
+   const pending=this.bindings.get(event.sessionID)?.admission;
+   if(pending&&!await pending)throw new Tool.Error({message:'ADMISSION_ABORTED'});
    const b=await this.guard(event.sessionID);if(!b)return;
    const snapshot=this.config.agentSnapshots?.[b.agentID];if(snapshot?.system){const live=(await this.ctx.agent.get({agentID:b.agentID})).data;event.system=event.system.map(part=>part.type==='text'&&live.system&&part.text===live.system?{...part,text:snapshot.system!}:part);}
    for(const name of Object.keys(event.tools))if(this.denied(b.prepared.spec.role,name))delete event.tools[name];
@@ -250,15 +253,22 @@ export class OpenCodeAdapter implements DurableAdapter {
   await this.ctx.session.update({sessionID:p.sessionId,metadata:{...session.metadata,ultracodePermissions:{rules:b.observedRules??[],appended:(b.observedRules??[]).slice(b.sessionRules.length)}}});
   if(this.suspended)throw Error('SERVICE_SUSPENDED');if(signal.aborted){await this.ctx.session.interrupt({sessionID:p.sessionId});throw Error('ADMISSION_ABORTED_AFTER_CREATE');}
   this.config.assertDispatch?.(p);
-  const admission=await this.ctx.session.prompt({sessionID:p.sessionId,id:p.inputId,text:agentPrompt(p,this.config.prompts?.[p.spec.role]??this.config.prompts?.writer),resume:false,metadata:{ultracodeAttempt:p.attemptId}});
-  if(admission.id!==p.inputId||digest(admission.payload.text)!==digest(agentPrompt(p,this.config.prompts?.[p.spec.role]??this.config.prompts?.writer)))throw Error('CANONICAL_ADMISSION_MISMATCH');
-  const admittedSession=await this.ctx.session.get({sessionID:p.sessionId});this.verify(admittedSession,b);b.permissionPending=false;await this.ctx.session.update({sessionID:p.sessionId,metadata:{...admittedSession.metadata,ultracodePermissions:{rules:b.observedRules??[],appended:(b.observedRules??[]).slice(b.sessionRules.length)}}});
-  this.admitted.add(p.sessionId);
-  // Inspect accepted-but-pending state before the public stable-ID resume; pending is not failure.
-  await this.inspect(p);this.config.assertCurrent(p);
-  if(this.suspended)throw Error('SERVICE_SUSPENDED');
-  this.config.assertDispatch?.(p);
-  await this.ctx.session.prompt({sessionID:p.sessionId,id:p.inputId,text:agentPrompt(p,this.config.prompts?.[p.spec.role]??this.config.prompts?.writer),resume:true,metadata:{ultracodeAttempt:p.attemptId}});
+  // A duplicate prompt can return the original inbox item without starting the loop.
+  const text=agentPrompt(p,this.config.prompts?.[p.spec.role]??this.config.prompts?.writer);
+  let release!:(accepted:boolean)=>void;
+  b.admission=new Promise<boolean>(resolve=>{release=resolve;});
+  try{
+   const admission=await this.ctx.session.prompt({sessionID:p.sessionId,id:p.inputId,text,resume:true,metadata:{ultracodeAttempt:p.attemptId}});
+   if(admission.id!==p.inputId||digest(admission.payload.text)!==digest(text))throw Error('CANONICAL_ADMISSION_MISMATCH');
+   const admittedSession=await this.ctx.session.get({sessionID:p.sessionId});this.verify(admittedSession,b);b.permissionPending=false;
+   await this.ctx.session.update({sessionID:p.sessionId,metadata:{...admittedSession.metadata,ultracodePermissions:{rules:b.observedRules??[],appended:(b.observedRules??[]).slice(b.sessionRules.length)}}});
+   this.config.assertCurrent(p);
+   if(this.suspended)throw Error('SERVICE_SUSPENDED');
+   if(signal.aborted)throw Error('ADMISSION_ABORTED_AFTER_CREATE');
+   this.config.assertDispatch?.(p);
+   this.admitted.add(p.sessionId);
+   release(true);
+  }catch(error){release(false);throw error;}
   const attempt=this.attempt(b);if(signal.aborted&&!this.suspended)await attempt.interrupt();return attempt;
   }catch(error){if(!this.suspended)try{this.config.assertCurrent(p);await this.ctx.session.interrupt({sessionID:p.sessionId});}catch{/* stale local cleanup cannot control a new native owner */}throw error;}
  }
@@ -267,10 +277,12 @@ export class OpenCodeAdapter implements DurableAdapter {
  private clearIdleProof(sessionID:string){const wait=this.idleWaits?.get(sessionID);if(wait){wait.abort.abort();this.idleWaits.delete(sessionID);}}
  private async repair(p:Prepared,entry:{id:string;text:string}){
   const existing=this.repairing.get(entry.id);if(existing)return existing;
-  const work=(async()=>{await this.guard(p.sessionId);this.recoveryAuthority(p);this.config.assertDispatch?.(p);this.clearIdleProof(p.sessionId);await this.ctx.session.prompt({sessionID:p.sessionId,id:entry.id,text:entry.text,resume:false,metadata:{ultracodeAttempt:p.attemptId}});await this.schedule(p,entry);})();
+  const work=this.schedule(p,entry).then(async()=>{
+   await this.guard(p.sessionId);this.recoveryAuthority(p);this.config.assertDispatch?.(p);
+  });
   this.repairing.set(entry.id,work);try{await work;}finally{this.repairing.delete(entry.id);}
  }
- /** Starts the agent loop for an admitted input; the host ignores this while a loop is live. */
+ /** Retry the stable input without duplicating it. A host may deduplicate without waking. */
  private async schedule(p:Prepared,entry:{id:string;text:string}){
   await this.guard(p.sessionId);this.recoveryAuthority(p);
   if(this.suspended)throw Error('SERVICE_SUSPENDED');

@@ -8,7 +8,7 @@ Ultracode lets your OpenCode agent run multi-agent workflows in the background. 
 
 You need [OpenCode](https://opencode.ai/docs/) `>=2.3.0 <3.0.0`, [Bun](https://bun.sh/) 1.4.3 or newer, Git, and Apple Clang 21 or newer (from Xcode or the Command Line Tools). Configure a working model in OpenCode first. No particular agent, provider, MCP server, or other plugin is required.
 
-1. **Build from source.** There is no npm package or GitHub release archive yet.
+1. **Get the package.** Download the versioned `.tgz` from [GitHub Releases](https://github.com/Dev-Lab-Phuket/opencode-ultracode/releases), save it as `opencode-ultracode.tgz` and skip to step 2, or build from source:
 
    ```sh
    git clone https://github.com/Dev-Lab-Phuket/opencode-ultracode.git
@@ -21,7 +21,7 @@ You need [OpenCode](https://opencode.ai/docs/) `>=2.3.0 <3.0.0`, [Bun](https://b
 
    See the [installation guide](docs/installation.md) for native runtime and package verification details.
 
-2. **Unpack and verify.** Run these commands from the checkout. If `dest` already points to an install, change it to a new directory. OpenCode loads the plugin from that path.
+2. **Unpack and verify.** Run these commands from the directory containing the package. If `dest` already points to an install, change it to a new directory. OpenCode loads the plugin from that path.
 
    ```sh
    dest="$HOME/.local/share/ultracode-preview"

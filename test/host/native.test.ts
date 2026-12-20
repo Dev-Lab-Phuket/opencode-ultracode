@@ -54,9 +54,9 @@ test("live: accepted input is pending, stable ID is first-admission-wins", async
 });
 
 test("live: admitted invalid agent settles failed, never success from idle", async () => {
-  // Retrying the exact admission wakes it; the persisted original payload must survive.
+  // A duplicate ID may be a no-op. Start execution with a fresh input.
   await host.request("POST", "/api/session/" + parentID + "/prompt", {
-    id: "msg_m0_input", text: "ignored duplicate", resume: true,
+    id: "msg_m0_start", text: "start", resume: true,
   });
   let session: any;
   for (let attempt = 0; attempt < 100; attempt++) {

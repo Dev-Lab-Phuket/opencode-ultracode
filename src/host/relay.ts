@@ -38,7 +38,9 @@ function languageModel(modelId:string){
     if(kind!=='primary'||!sessionID){emit('Ultracode workflow');return;}
     const text=await answer(sessionID);if(settled)return;if(text!==undefined){emit(text);return;}
     gate=emit;relay.gates.set(sessionID,gate);
-    options.abortSignal?.addEventListener('abort',()=>{cancelled();try{controller.close();}catch{}},{once:true});
+    const abort=()=>{cancelled();try{controller.close();}catch{}};
+    if(options.abortSignal?.aborted)abort();
+    else options.abortSignal?.addEventListener('abort',abort,{once:true});
    },cancel(){cancelled();}});
    return {stream};
   }};
@@ -51,6 +53,20 @@ async function register(ctx:Context){
   registrations.push(await ctx.provider.transform(editor=>editor.add({info:{...Provider.Info.empty(id),name:'Ultracode',activation:'enabled',package:'aisdk:'+RELAY_PROVIDER,settings:{}} as Provider.Info,models:[model]})));
   registrations.push(await ctx.aisdk.hook('sdk',event=>{if(event.package===RELAY_PROVIDER)event.sdk={languageModel:(modelId:string)=>languageModel(modelId)};}));
   registrations.push(await ctx.session.hook('model.request',event=>{if(String(event.model.providerID)!==RELAY_PROVIDER)return;event.headers[SESSION_HEADER]=String(event.sessionID);event.headers[KIND_HEADER]=event.kind;}));
+  // Some hosts report an interrupted turn without cancelling the provider stream.
+  if(ctx.event?.subscribe){
+   const controller=new AbortController();
+   registrations.push({async dispose(){controller.abort();}});
+   void (async()=>{
+    for await(const event of ctx.event.subscribe({signal:controller.signal})){
+     if(controller.signal.aborted)return;
+     if(event.type!=='session.execution.interrupted')continue;
+     const sessionID=event.data.sessionID;
+     if(!releaseHeld(sessionID,''))continue;
+     for(const owner of relay.owners)owner.cancelled(sessionID);
+    }
+   })().catch(()=>{/* Stream cancellation remains available on hosts without events. */});
+  }
  }catch(error){for(const registration of registrations.reverse())await registration.dispose().catch(()=>{});throw error;}
  return {dispose:async()=>{for(const registration of registrations.reverse())await registration.dispose().catch(()=>{});}};
 }

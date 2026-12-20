@@ -5,6 +5,9 @@ import {ROOT,ENGINE_COMMIT,ARCHIVE_SHA,nativeIdentity} from '../src/runtime/buil
 import {verifyPublication} from '../src/storage/build-publication';
 if(process.platform!=='darwin'||process.arch!=='arm64')throw Error('RELEASE_PLATFORM_UNPROVEN');
 await nativeIdentity();verifyPublication();
+for(const file of ['dist/native-worker','dist/publication.dylib']){
+ if((await readFile(ROOT+file)).includes(ROOT))throw Error('BUILD_PATH_IN_RELEASE: '+file);
+}
 let archive:Uint8Array;try{archive=execFileSync('git',['-C',ROOT+'dist/native-tracker-source','archive',ENGINE_COMMIT],{maxBuffer:32*1024*1024,stdio:['ignore','pipe','ignore']});}catch{archive=await readFile(ROOT+'vendor/quickjs-ng.tar');}
 if(createHash('sha256').update(archive).digest('hex')!==ARCHIVE_SHA)throw Error('ENGINE_ARCHIVE_MISMATCH');
 await mkdir(ROOT+'vendor',{recursive:true});await writeFile(ROOT+'vendor/quickjs-ng.tar',archive);
