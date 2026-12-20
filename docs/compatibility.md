@@ -10,6 +10,8 @@ The native runtime currently requires macOS on Apple Silicon, Bun 1.4.3 or newer
 
 - Creating an existing session ID returns that session. Ultracode verifies its identity, workspace, model and authority before dispatch.
 - Prompt admission is not completion. Stable message IDs deduplicate admission, not arbitrary tool effects. Each physical attempt owns a child session and correlated input.
+- Child sessions request execution on the first prompt. OpenCode 2.6.5 can leave a queued prompt idle when the same ID is submitted again with `resume:true`. Ultracode checks the canonical input and session permissions before releasing model context.
+- When the host exposes execution events, the relay also listens for interrupted turns. A matching interrupted idle record confirms the stop even if the provider stream received no cancellation.
 - Native completion does not guarantee tool success or schema-valid output; output is validated separately.
 - Each workflow attempt owns one run session, a child of the launching lead that uses the plugin's in-process `ultracode-relay/relay` model. Its single turn stays open while the workflow runs; units are children of the run session, so the host's per-child `<subagent>` reports go to the run session, never the lead. When the workflow finishes, that turn answers with the consolidated result and the host reports it to the lead once.
 - Interrupting the run session stops the workflow. Host shutdown or plugin reload does not; after restart Ultracode prompts the run session again and the workflow continues.

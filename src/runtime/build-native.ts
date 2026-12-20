@@ -1,4 +1,5 @@
 import {execFileSync,spawnSync} from 'node:child_process';
+import {relative} from 'node:path';
 import {createHash} from 'node:crypto';
 import {GUEST_V1} from './guest-v1';
 import {buildPublication} from '../storage/build-publication';
@@ -8,6 +9,12 @@ export const ARCHIVE_SHA='3071bf6c3c0382dcffc4ce1a8e72601d7fef3d5a551ba36d818841
 export const ROOT=new URL('../../',import.meta.url).pathname;
 export const BINARY=ROOT+'dist/native-worker';
 const directory=ROOT+'dist/native-tracker-source';
+// Keep the builder's checkout path out of debug information and sanitizer diagnostics.
+export const workerFlags=['-O1','-g','-fdebug-compilation-dir=.','-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-omit-frame-pointer','-D_GNU_SOURCE'];
+export function workerArgs(directory:string,target:string){
+ const sourceDir=relative(ROOT,directory);
+ return [...workerFlags,'-I',sourceDir,'src/runtime/native-worker.c',...['quickjs.c','cutils.c','dtoa.c','libregexp.c','libunicode.c'].map(p=>sourceDir+'/'+p),'-o',target,'-lm','-lpthread'];
+}
 const sha=(bytes:Uint8Array|string)=>createHash('sha256').update(bytes).digest('hex');
 const command=(cmd:string,args:string[])=>execFileSync(cmd,args,{cwd:ROOT,encoding:'utf8',timeout:60000,maxBuffer:1024*1024});
 export async function buildNative():Promise<void>{
@@ -21,9 +28,8 @@ export async function buildNative():Promise<void>{
  const tree=command('git',['-C',directory,'ls-tree','-r','--full-tree',ENGINE_COMMIT]);
  for(const row of tree.trim().split('\n')){if(row==='160000 commit a5e69a1534de88d1eb29b76657d84c8541b72df7\ttest262')continue;const match=/^(100644|100755) blob ([0-9a-f]{40})\t(.+)$/.exec(row);if(!match)throw Error('SOURCE_MANIFEST_TYPE');const bytes=await Bun.file(directory+'/'+match[3]).bytes();const digest=createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex');if(digest!==match[2])throw Error('SOURCE_MANIFEST_MISMATCH:'+match[3]);}
  const compiler=appleClang();
- const flags=['-O1','-g','-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-omit-frame-pointer','-D_GNU_SOURCE'];
- const args=[...flags,'-I',directory,ROOT+'src/runtime/native-worker.c',...['quickjs.c','cutils.c','dtoa.c','libregexp.c','libunicode.c'].map(p=>directory+'/'+p),'-o',BINARY,'-lm','-lpthread'];
- const built=spawnSync('/usr/bin/clang',args,{cwd:ROOT,encoding:'utf8',timeout:60000});
+ const flags=workerFlags;
+ const built=spawnSync('/usr/bin/clang',workerArgs(directory,BINARY),{cwd:ROOT,encoding:'utf8',timeout:60000});
  if(built.status!==0)throw Error('NATIVE_BUILD:'+built.stderr);
  const identity={engine:ENGINE_COMMIT,archive:ARCHIVE_SHA,compiler,flags,platform:process.platform,arch:process.arch,source:sha(await Bun.file(ROOT+'src/runtime/native-worker.c').bytes()),bootstrap:sha(GUEST_V1),binary:sha(await Bun.file(BINARY).bytes())};
  // Generated build output, not a hand-authored source artifact.

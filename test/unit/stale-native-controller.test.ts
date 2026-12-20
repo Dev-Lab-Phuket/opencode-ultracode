@@ -33,8 +33,8 @@ for(const scenario of ['tool.execution','session.context','disabled','tools-disa
     revoked:new Set(),observations:new Map(),interruptionReasons:new Map(),repairing:new Map(),bind:async()=>({model:{providerID:'local',id:'fixture'}}),verify(){},guard:async()=>{}});
    native.ctx={session:{get:async()=>session,context:async()=>messages,active:async()=>{expect(deliveries).toEqual([]);return ++activeReads===1&&resumed?{[p.sessionId]:{type:'running'}}:{};},prompt:async(request:any)=>{
     expect(request.sessionID).toBe(p.sessionId);deliveries.push([request.id,request.resume]);
-    if(!request.resume)messages.push({id:request.id,type:'user',text:request.text,time:{created:4}});
-    else if(silent){await native.inspect(p,true);native.observations.get(p.sessionId).since-=10000;}
+    messages.push({id:request.id,type:'user',text:request.text,time:{created:4}});
+    if(silent){await native.inspect(p,true);native.observations.get(p.sessionId).since-=10000;}
     else{session.outcome='succeeded';session.time.idle=7;messages.push({id:'final',type:'assistant',time:{created:5,completed:6},content:[{type:'text',text:'continued'}]},{id:'idle2',type:'idle',outcome:'succeeded',time:{created:7}});}
    }},permission:{list:async()=>[]}};return native.attempt({prepared:p});
   },async reconcile(){throw Error('must not settle or rerun before continuation');},async interruptPrepared(){return 'confirmed';}};
@@ -45,6 +45,6 @@ for(const scenario of ['tool.execution','session.context','disabled','tools-disa
   expect(await store.readArtifact({hash:row.blob!,bytes:row.bytes!}),JSON.stringify(result)).toMatchObject(resumed&&!silent?{ok:true,output:'continued'}:{ok:false,error:{code:'NATIVE_TOOL_OUTCOME_UNKNOWN',outcomeCertainty:'unknown'}});
   const events=store.db.query("SELECT type,payload FROM run_events WHERE run_id=? AND type IN ('RestartContinuation','AttemptSettled','AgentStalled','ReadOnlyRerun') ORDER BY seq").all(id) as {type:string;payload:string}[];
   expect(events.map(e=>e.type)).toEqual(resumed?['RestartContinuation','AttemptSettled']:['AttemptSettled']);expect(store.get(id).attempts).toBe(1);
-  const input=JSON.parse(events[0]!.payload).id;expect(deliveries).toEqual(resumed?[[input,false],[input,true]]:[]);
+  const input=JSON.parse(events[0]!.payload).id;expect(deliveries).toEqual(resumed?[[input,true]]:[]);
  }finally{store.close();await rm(root,{recursive:true,force:true});}
 },15000);

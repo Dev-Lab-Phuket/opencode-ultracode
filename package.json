@@ -1,6 +1,6 @@
 {
   "name": "opencode-ultracode",
-  "version": "0.1.0-preview.99",
+  "version": "0.1.0-preview.100",
   "type": "module",
   "description": "Background multi-agent workflows for OpenCode",
   "exports": {
