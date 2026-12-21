@@ -68,6 +68,20 @@ Inspection includes a bounded `SETTLEMENT_NO_PROGRESS` diagnostic after 30 secon
 
 Project .opencode/workflows, parent repository and personal workflows override the 26 built-ins. Personal configuration resolves OPENCODE_CONFIG_DIR, XDG_CONFIG_HOME/opencode, then ~/.config/opencode; workflows live in its workflows directory. Matching /commands launch workflows. /wf-list, /wf-explain and /wf-export inspect/export references. Export requires overwrite=true for existing files.
 
+### Catalog workflow arguments
+
+| Workflow | Argument | Default and behavior |
+|---|---|---|
+| `feature-factory` | `stage` | `"plan"`: read-only proposal, requires `prd`; accepts `codebase` and `maxModules` (default `4`). `"build"` implements only the approved rows. |
+| `feature-factory` | `approvedPlan` | No default; required for `"build"`. Pass the approved or trimmed proposal, or a routine charter with nonempty `modules` and `checks` arrays. Missing, malformed or overlapping ownership fails before writers run. |
+| `feature-factory` | `sizeReceipt` | `true`; set `false` to omit the build receipt. An overrun does not change the build status. |
+| `deep-code-review` | `contract` | Omitted by default. Pass an approved plan object or acceptance text; reviewers and the skeptic receive it, and the skeptic verdict adds `inContract` and `recommend` (`fix`, `decline` or `replan`). |
+| `sdlc-orchestrator` | `stage`, `approvedPlan` | Omitted by default; passed unchanged to the `feature-factory` handoff when supplied. |
+
+The proposal contains `baseSha`, `smallestPath`, `reuses`, `newModulesOrState`, `exclusions`, `acceptanceCriteria: [{requirement, specRef}]`, `modules: [{name, fileAreas, isFoundation, notes}]`, `estimate: {application, test, generated}` and optional `checks`. A routine charter can omit `isFoundation` and `notes` and use check command strings. `fileAreas` are repo-relative files or directory prefixes, not globs.
+
+The receipt identifies `baseSha` and `candidate: {head, diffHash}` and reports Git numstat additions (`added`), `estimate`, `delta`, `unclassifiedPaths`, `binaryPaths` and `persistenceOrCoordination` (or `none` when there is none). Classify generated paths first, then tests, then application by repository convention. Unavailable fields are `null`. See [plan, then build](workflows.md#plan-then-build).
+
 ## Agent isolation worktrees
 
 `agent(prompt, {isolation:"worktree"})` creates a separate branch/worktree from the run workspace’s HEAD. Clean worktrees are removed (branches stay); dirty worktrees are retained. Inspection lists each isolation record, including `copied` relative paths.
@@ -86,4 +100,4 @@ OpenCode >=2.3.0 <3.0.0 is supported through capability checks. Skill registrati
 
 Journal schema 10 upgrades schema 9 transactionally with additive roadmap tables, preserving existing runs and events. Older and future schemas still fail with `SCHEMA_RESET_REQUIRED`; preserve needed records before handling an unsupported journal. Run identity covers journaled source, args, budget, origin/workspace and resolved launch semantics, not the installed harness build. Restarts replay the settled prefix on the currently installed runtime without repeating child sessions. A changed call sequence fails with `REPLAY_DIVERGED` naming the ordinal; it never waits for attention. Shipped native artifacts still undergo `BINARY_PROVENANCE` integrity verification.
 
-Every completion is a lead checkpoint. Run roadmap-plan once, then for each milestone create a branch from its dependency's branch (the base branch with no dependencies, or a local merge of every verified dependency branch when there are several), run unmodified feature-factory with its PRD/tickets, inspect and commit locally (lead or writer agent). Independent dependency chains run as parallel tracks in linked worktrees, 2-3 at once by default. Never push. Critical and high review findings are fixed; medium and low ones prefer safe refusal, an existing downstream check or a documented known limit. See [multi-milestone implementation](workflows.md#multi-milestone-implementation). Fix workflows bound their own loops (at most 3 rounds); the lead has no fixed relaunch count and relaunches targeted fixes only while each attempt makes progress, then preserves an unstable checkpoint and repairs the prerequisite instead of advancing dependent work. A failure introduced by this plan never becomes an accepted downstream baseline.
+Every completion is a lead checkpoint. Independent milestone chains run as parallel tracks in linked worktrees, 2-3 at once by default. Keep plan-only runs unbound and bind writing runs. See [multi-milestone implementation](workflows.md#multi-milestone-implementation) for acceptance and recovery.

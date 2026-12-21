@@ -4,11 +4,11 @@ For multi-milestone specifications, run roadmap-plan once and record stable mile
 
 ## Plan and bind at launch
 
-The first milestone launch can create, bind and select its plan atomically:
+Keep read-only plan runs unbound (no `roadmapPlan`, `roadmapId` or `milestoneId`), even when a roadmap is selected. After the lead approves or trims the plan, the first writing run can create, bind and select the roadmap atomically:
 
 ```js
 ultracode_run({
-  workflow: "feature-factory", args: { /* milestone inputs */ },
+  workflow: "feature-factory", args: {stage: "build", approvedPlan},
   roadmapPlan: {
     title: "Checkout redesign", specRef: "docs/checkout-spec.md",
     milestones: [
@@ -29,12 +29,12 @@ Use `ultracode_control` with `action:"roadmap"` and `input.operation` `list`, `g
 
 ## Keep milestones proportionate
 
-Write the engineering brief from [proportionate code](proportionate-code.md) (house style, accepted limits, size budget in added code and test lines) before the first milestone, put it into each milestone's feature-factory PRD, and quote it to every reviewer and fixer. When the codebase ships migrations ahead of code, review the schema against the brief before the migration ships: every column must be read by code the spec needs, so recovery-machinery columns never reach production first. Findings the spec accepts are deferred, not fixed. Before verifying the milestone, launch one cutting-pass writer bound to the same `milestoneId`: it deletes code that neither the spec nor its acceptance tests need, keeps the checks green, and reports added lines against the budget. Report an exceeded budget in the milestone evidence; do not treat it as a failure or hide it.
+Use the [engineering brief](proportionate-code.md) as the contract. If migrations ship first, review the schema against the brief before the migration ships: every column must serve code the spec needs. Bind any cutting-pass writer to the same `milestoneId`.
 
 ## Keep the roadmap in sync
 
-- **Bind every milestone launch.** Pass `milestoneId` on every launch that does milestone work, including fix, review, gate and verification runs. A launch without it is not recorded; when the session has a selected roadmap, its launch reply says "Not tracked on roadmap". Diagnostic or probe launches may stay unbound, but restore `milestoneId` afterwards. Attach a run launched without it using `link-run`.
-- **Verify when a milestone completes.** A successful run only marks a milestone implemented. When the milestone's last unit and gates are done, finish that run with a top-level `roadmapVerification`. Automatic verification needs the run workspace to be the clean, attached Git checkout that holds the milestone commit, so pass the code repository or worktree as `workspace` when it differs from the session directory. When that cannot apply (dirty root checkout, nested repository, multiple repositories), record the verification yourself with `milestone-update` and `verification_passed` evidence carrying the acceptance and zero-exit check receipts.
+- **Bind milestone work, not planning.** Pass `milestoneId` on build, repair, review and final verification runs. Unbound planning or probes are not recorded; a selected roadmap's launch reply says "Not tracked on roadmap". Use `link-run` for milestone work accidentally launched unbound, not for plan-only runs.
+- **Verify only final acceptance.** A successful build alone marks a milestone implemented, not verified; a plan run does neither. When work is done and the final candidate passes acceptance, return top-level `roadmapVerification` with that evidence. Automatic verification needs the run workspace to be the clean, attached Git checkout that holds the milestone commit, so pass the code repository or worktree as `workspace` when it differs from the session directory. When that cannot apply (dirty root checkout, nested repository, multiple repositories), record the verification yourself with `milestone-update` and `verification_passed` evidence carrying the acceptance and zero-exit check receipts.
 - **Only `dependsOn` gates a milestone.** A milestone may start once its transitive `dependsOn` prerequisites are verified (and any verification-first targets are met). Milestone order, sibling tracks and unrelated unresolved milestones never block it, so give each milestone only its real prerequisites and leave independent tracks without edges between them. Verification is acceptance plus passing check receipts, not review outcomes: a review finding you disputed or deferred is not a failing check, so record it in the verification summary rather than leaving the milestone unresolved. Only failing check commands keep a milestone unstable. Never skip a roadmap or launch unbound because you expect review gates or parallel tracks to block progress.
 - **Close prerequisites before advancing.** Read implemented, unstable and blocked milestones, not just successful runs. Recording why an item is open is not permission to continue its dependents. Repair and verify its exact source candidate first. Never delete dependency edges, downgrade the gate or launch milestone work unbound to evade a rejection.
 

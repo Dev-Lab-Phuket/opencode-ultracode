@@ -11,12 +11,12 @@ What it prevents, from a real run: a 428-line product spec for a self-serve canc
 
 ## Engineering brief, before any code
 
-Write it into the run's brief file, and into each milestone's feature-factory PRD, before implementation starts:
+For non-routine catalog or custom work, first run a read-only plan. Ask for the base commit, smallest working path, reuse and additions with reasons, deliberate exclusions and what happens instead, acceptance with spec references, disjoint file ownership and a size estimate. Derived tickets are suggestions. Approve or trim the proposal, then pass it in the build run's args and the shared brief before any code is written. For routine work, skip the plan run and pass a short charter with ownership and checks.
 
 - **House style.** Name two or three existing modules the feature should look like, and the codebase's existing answer for each recurring concern. Example: "retries use a provider idempotency key plus a unique index, as `ChargeService` does". New code follows those patterns. A new pattern needs a stated reason in the brief.
 - **Accepted limits.** List the failures that are deliberately not handled in code, and what happens instead: the user sees the normal error, support fixes it by hand, last write wins. Accepted limits give agents permission not to build something. Without the list, every reviewer finding becomes a requirement.
-- **Size budget.** Estimate the smallest implementation of each area that follows house style, from the spec and similar existing code, and write down the reasoning. Record added application lines and test lines separately. Tests should not exceed about 1.5 times the code.
-- **Sources of truth.** The product spec and this brief are the requirements. Derived contracts, decision logs and earlier review findings are not. Never grade code against a document that was itself derived from the code's design.
+- **Size estimate.** Estimate added application, test and generated lines separately, using similar code as a guide. Compare the size receipt with the estimate at completion. Investigate overruns and new persistence or coordination; line counts are neither a quality score nor a gate.
+- **Sources of truth.** The product spec and the lead-approved plan govern scope. Agent-written proposals and review findings are not binding. Give writers, reviewers, skeptics and fixers the current brief and exact acceptance.
 
 ## Red flags
 
@@ -33,10 +33,9 @@ When one appears, write down the simpler design and the accepted limits it relie
 
 ## Review and repair
 
-- Treat reviewers and external review tools as advisory, never as merge or push gates.
-- Fix a finding only when it has a concrete, plausible trigger and breaks behaviour the spec describes, and the fix is small next to the risk.
-- A finding whose fix needs a lock, lease, journal, retry protocol or reconciliation goes on the accepted-limits list unless the brief requires it.
-- A finding already recorded as an accepted limit never blocks a commit, push or milestone.
+- Repair automatically only with verified evidence of an approved requirement or acceptance violation, or concrete harm the plan clearly forbids, when the smallest fix fits the approved design and the owner's files. Severity alone does not authorize a repair.
+- Refuted, unassigned or unverified findings never dispatch repairs. Report unverified findings as unresolved. For other confirmed findings and open choices, build only the simplest approved version and return `decisionsNeeded: [{summary, evidence, recommend, blocks}]` through normal completion. Use an exact file:line or check receipt plus the concrete outcome; recommend `fix`, `decline` or `replan`, and use a boolean `blocks`.
+- The lead records what to fix or decline and why. A broader fix needs a revised brief first. Prefer existing safeguards or a recorded limit over a new lock, journal or recovery protocol the plan does not require.
 
 ## Cutting pass
 
@@ -46,7 +45,7 @@ Before each milestone is verified, one writer compares the diff with the spec an
 - guards for accepted limits;
 - tests of removed machinery (delete them, never rewrite their stubs).
 
-Keep the suite green. Report added code and test lines against the budget per area. Exceeding the budget is reported with its reason, never hidden.
+Keep the suite green. Report measured added application, test and generated lines against the estimate. Explain overruns without treating them as failures.
 
 ## Whole-branch cutting pass
 

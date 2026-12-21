@@ -22,8 +22,8 @@
  *   - Parallel research + impact analysis with a JUSTIFIED barrier: the plan
  *     genuinely needs both halves (changes × usage = risk)
  *   - Bounded fix loop: verify -> cluster failures -> parallel fixers ->
- *     re-verify, max N rounds, honest failure report if the loop doesn't
- *     converge (no infinite churn)
+ *     re-verify after each repair, stopping on repeated state and failures
+ *     or after the repair cap
  *   - Web research delegated to a subagent that can use WebSearch/WebFetch
  *     via ToolSearch — the workflow script itself never touches the network
  *
@@ -32,7 +32,7 @@
  *   Typically 8-15 agents for a well-documented package.
  *
  * OUTPUT
- *   { package, from, to, status, riskNotes, rounds, remaining }
+ *   { package, from, to, status, riskNotes, rounds, remaining, stopReason? }
  */
 
 export const meta = {
@@ -108,6 +108,10 @@ const VERIFY_SCHEMA = {
   properties: {
     passed: { type: 'boolean' },
     summary: { type: 'string' },
+    candidateHash: { type: 'string' },
+    failedChecks: { type: 'array', items: { type: 'object', required: ['command', 'exitCode'],
+      properties: { command: { type: 'string', minLength: 1 }, exitCode: { type: 'integer', not: { const: 0 } } },
+    } },
     failures: {
       type: 'array',
       items: {
@@ -206,8 +210,8 @@ await agent(
    Steps: ${JSON.stringify(plan.steps, null, 2)}
    Risk notes: ${plan.riskNotes}
    Use the repository's own package manager (respect the lockfile format). Make
-   the code changes the plan calls for. Do not run the full test suite — the
-   stabilize loop handles that. Report what you did.`,
+   the code changes the plan calls for without committing. Leave the full test suite
+   to the stabilize loop. Report what you did.`,
   { label: 'apply' },
 )
 
@@ -222,28 +226,55 @@ phase('Stabilize')
 
 let rounds = 0
 let verification = null
+let previous = null
+let stopReason
 
-while (rounds < maxFixRounds) {
-  rounds++
+while (true) {
   verification = await agent(
-    `Verify the "${pkg}" upgrade (round ${rounds}/${maxFixRounds}). Run the repo's
-     build/typecheck and test suite (find the commands). Scrutinize especially:
+    `Verify the "${pkg}" upgrade after ${rounds}/${maxFixRounds} repair rounds. Run the repo's
+     build/typecheck and test suite (reuse the same commands in each round). Scrutinize especially:
      ${(plan.testFocus || []).join('; ') || 'all touched areas'}.
-     Cluster failures by root cause — not one entry per failing test.`,
-    { label: `verify:r${rounds}`, phase: 'Stabilize', schema: VERIFY_SCHEMA },
+     Do not edit or commit. Cluster failures by root cause — not one entry per failing test.
+     Return failedChecks separately: the exact command and numeric exitCode for every failed check.
+     On failure, run this Bash snippet from the repository root and return its hash as candidateHash only on success.
+
+     set -eo pipefail
+     (
+       git diff --binary --full-index --no-ext-diff --no-textconv HEAD -- | git hash-object --stdin || exit 1
+       git ls-files --others --exclude-standard -z | while IFS= read -r -d '' path; do
+         printf '%s\\0' "$path"
+         if [ -L "$path" ]; then
+           readlink "./$path" | git hash-object --stdin || exit 1
+         else
+           git hash-object --no-filters -- "./$path" || exit 1
+         fi
+       done
+     ) | git hash-object --stdin`,
+    { label: `verify:r${rounds + 1}`, phase: 'Stabilize', schema: VERIFY_SCHEMA },
   )
   if (!verification || verification.passed) break
 
-  const clusters = verification.failures.slice(0, 3)
-  if (verification.failures.length > 3) log(`Round ${rounds}: fixing top 3 of ${verification.failures.length} clusters`)
+  const checks = verification.failedChecks || []
+  const failureIds = [...new Set(checks.map(c => JSON.stringify([c.command.trim(), c.exitCode])))].sort()
+  const receipt = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(verification.candidateHash) && failureIds.length
+    ? JSON.stringify([verification.candidateHash, failureIds]) : null
+  if (receipt && receipt === previous) { stopReason = 'no_progress'; break }
+  previous = receipt
+  if (!(rounds < maxFixRounds)) break
+
+  const failures = verification.failures || []
+  const clusters = failures.slice(0, 3)
+  if (!clusters.length) break
+  rounds++
+  if (failures.length > 3) log(`Round ${rounds}: fixing top 3 of ${failures.length} clusters`)
   await parallel(clusters.map((f, i) => () =>
     agent(
       `Fix this failure cluster caused by upgrading "${pkg}" to ${research.targetVersion}:
        ${f.description}
        Files: ${(f.files || []).join(', ') || 'identify from the failure'}
        Known breaking changes for reference: ${JSON.stringify(research.breakingChanges)}
-       Fix forward (adopt the new API) rather than pinning back. Edit in place;
-       run only the narrow check for this cluster.`,
+       Fix forward (adopt the new API) rather than pinning back. Edit in place
+       without committing; run only the narrow check for this cluster.`,
       { label: `fix:r${rounds}:${i}`, phase: 'Stabilize' },
     ),
   ))
@@ -257,5 +288,6 @@ return {
   status: green ? 'upgraded' : 'unstable',
   riskNotes: plan.riskNotes,
   rounds,
-  remaining: green ? [] : (verification ? verification.failures : ['verifier unavailable']),
+  remaining: green ? [] : (verification ? verification.failures || [verification.summary] : ['verifier unavailable']),
+  ...(stopReason ? { stopReason } : {}),
 }

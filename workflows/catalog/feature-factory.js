@@ -1,295 +1,208 @@
 /**
- * feature-factory — a CONDUCTOR: composes prd-decompose + deep-code-review around
- * a parallel implementation stage
- * ==============================================================================
- *
- * USE CASE
- *   The composition demo: PRD in, reviewed working code out. Encapsulated
- *   sub-workflows do what they already know how to do — `prd-decompose` turns
- *   the PRD into a ticketed backlog, `deep-code-review` adversarially reviews
- *   each module's diff — and this script supplies only what composition needs:
- *   grouping tickets into disjoint modules, implementing them in parallel,
- *   feeding each module's diff to its own review child, and repairing what
- *   the reviews confirm.
- *
- * COMPOSITION RULES DEMONSTRATED
- *   - `workflow(name, args)` runs a saved workflow inline; its structured
- *     RETURN VALUE is the composition interface (this is why every library
- *     script returns queryable objects, not prose)
- *   - Nesting is ONE LEVEL: this conductor calls leaf workflows; a leaf must
- *     never call workflow() itself. Invoke feature-factory directly — never
- *     from another script.
- *   - Children share this run's concurrency cap, agent counter, and token
- *     budget; their agents appear grouped under the child's name. Budget
- *     checks between stages matter more here than anywhere else.
- *
- * WHEN TO USE
- *   - Greenfield features specced in a PRD, sized for one repo
- *   - As the template for your own conductors (swap the children)
- *
- * ARGS  (required: prd)
- *   { prd: string, codebase?: string, maxModules?: number, review?: string }
- *   - prd: path to the PRD file, or the PRD text itself
- *   - codebase: context hint passed through to prd-decompose
- *   - maxModules: implementation shards (default 4; excess lanes deferred, loudly)
- *   - review: "per-module" (default), "final" or "none". per-module runs one
- *     deep-code-review child per module, which catches more mistakes from
- *     weaker implementer models. final runs one review of the whole change
- *     after implementation, which is cheaper when implementers are strong.
- *     none skips review; the global verification still runs.
- *
- * COST PROFILE
- *   HEAVY — the most expensive workflow in the library: prd-decompose (~8
- *   agents) + 1 planner + 1 implementer per module + a full deep-code-review
- *   per module (~10 agents each) + repairs + verify. Reserve a generous
- *   budget ("+500k"-style) for a real PRD. review "final" replaces the
- *   per-module reviews with one (~10 agents); "none" drops them.
- *
- * OUTPUT
- *   { backlog, review, modules: [...], verification, deferred, notes }
+ * Run directly: this conductor composes prd-decompose and deep-code-review.
+ * Args: stage='plan' takes prd, codebase? and maxModules?; stage='build' takes
+ * approvedPlan, review? ('per-module', 'final' or 'none') and sizeReceipt?.
+ * Returns a read-only proposal or a build with verification and decisionsNeeded.
  */
 
 export const meta = {
   name: 'feature-factory',
-  description: 'Conductor: prd-decompose the spec, implement disjoint modules in parallel, deep-code-review each module as a sub-workflow, repair confirmed findings, verify globally',
-  whenToUse: 'PRD-to-reviewed-code for a feature sized to one repo — or as the template for composing your own multi-workflow conductors',
+  description: 'Propose a read-only feature plan, or implement and verify lead-approved disjoint modules',
+  whenToUse: 'PRD-to-reviewed-code for a feature sized to one repo',
   phases: [
-    { title: 'Decompose', detail: 'prd-decompose sub-workflow -> ticketed backlog' },
-    { title: 'Plan modules', detail: 'group tickets into disjoint file-area modules' },
-    { title: 'Implement', detail: 'foundations first, then parallel module builders' },
-    { title: 'Review', detail: 'deep-code-review sub-workflows: per module (default), one final, or none' },
-    { title: 'Stabilize', detail: 'repair confirmed findings, verify globally' },
+    { title: 'Decompose', detail: 'prd-decompose sub-workflow -> suggested backlog' },
+    { title: 'Plan modules', detail: 'propose the smallest path and disjoint ownership' },
+    { title: 'Implement', detail: 'approved foundations first, then parallel module builders' },
+    { title: 'Review', detail: 'deep-code-review: per module (default), one final, or none' },
+    { title: 'Stabilize', detail: 'repair within contract, verify globally, measure size' },
   ],
 }
 
-const MODULES_SCHEMA = {
-  type: 'object',
-  required: ['modules'],
-  properties: {
-    modules: {
-      type: 'array',
-      items: {
-        type: 'object',
-        required: ['name', 'ticketIds', 'fileAreas', 'isFoundation'],
-        properties: {
-          name: { type: 'string' },
-          ticketIds: { type: 'array', items: { type: 'string' } },
-          fileAreas: { type: 'array', items: { type: 'string' }, description: 'paths/globs this module owns — MUST be disjoint from every other module' },
-          isFoundation: { type: 'boolean', description: 'true if other modules depend on this (schema, scaffolding, shared types)' },
-          notes: { type: 'string' },
-        },
-      },
-    },
-    deferred: { type: 'array', items: { type: 'string' }, description: 'ticket ids that fit no module slot this run' },
-  },
+const TEXT = { type: 'string', minLength: 1 }
+const TEXTS = { type: 'array', items: TEXT }
+const SHA = { ...TEXT, description: 'full Git commit SHA' }
+const SIZE_KEYS = ['application', 'test', 'generated']
+const ESTIMATE = { type: 'object', required: [...SIZE_KEYS],
+  properties: Object.fromEntries(SIZE_KEYS.map(k => [k, { type: 'integer', minimum: 0 }])) }
+const DECISIONS = { type: 'array', items: { type: 'object', required: ['summary', 'evidence', 'recommend', 'blocks'],
+  properties: { summary: TEXT, evidence: TEXT, recommend: { enum: ['fix', 'decline', 'replan'] }, blocks: { type: 'boolean' } } } }
+const PLAN_FIELDS = {
+  baseSha: SHA, smallestPath: TEXT, reuses: TEXTS, newModulesOrState: TEXTS, exclusions: TEXTS, estimate: ESTIMATE,
+  acceptanceCriteria: { type: 'array', minItems: 1, items: { type: 'object', required: ['requirement', 'specRef'], properties: { requirement: TEXT, specRef: TEXT } } },
+  modules: { type: 'array', minItems: 1, items: { type: 'object', required: ['name', 'fileAreas', 'isFoundation', 'notes'],
+    properties: { name: TEXT, fileAreas: { ...TEXTS, minItems: 1 }, isFoundation: { type: 'boolean' }, notes: TEXT } } },
+  checks: TEXTS,
+}
+const PLAN_SCHEMA = { type: 'object', required: ['proposedPlan', 'decisionsNeeded'], properties: {
+  proposedPlan: { type: 'object', required: Object.keys(PLAN_FIELDS).filter(k => k !== 'checks'), properties: PLAN_FIELDS }, decisionsNeeded: DECISIONS,
+} }
+const IMPL_SCHEMA = { type: 'object', required: ['status', 'summary', 'decisionsNeeded'], properties: {
+  status: { enum: ['done', 'partial', 'blocked'] }, summary: TEXT, decisionsNeeded: DECISIONS,
+} }
+const VERIFY_SCHEMA = { type: 'object', required: ['passed', 'summary'], properties: { passed: { type: 'boolean' }, summary: TEXT, failures: TEXTS } }
+const RECEIPT_SCHEMA = { type: 'object', required: ['head', 'diffHash', 'paths', 'persistenceOrCoordination'], properties: {
+  head: SHA, diffHash: { ...TEXT, description: 'Git hash of the measured patch' }, persistenceOrCoordination: TEXT,
+  paths: { type: 'array', items: { type: 'object', required: ['path', 'kind', 'added'], properties: {
+    path: TEXT, kind: { enum: [...SIZE_KEYS, 'binary', 'unclassified'] }, added: { type: 'integer', minimum: 0 },
+  } } },
+} }
+
+const error = message => ({ status: 'error', error: `feature-factory: ${message}` })
+const stage = args?.stage === undefined ? 'plan' : args.stage
+const reviewMode = args?.review === undefined ? 'per-module' : args.review
+if (!['plan', 'build'].includes(stage)) return error('args.stage must be "plan" or "build"')
+if (!['per-module', 'final', 'none'].includes(reviewMode)) return error('args.review must be "per-module", "final" or "none"')
+if (args?.sizeReceipt !== undefined && typeof args.sizeReceipt !== 'boolean') return error('args.sizeReceipt must be a boolean')
+const text = v => typeof v === 'string' && !!v.trim()
+const texts = v => Array.isArray(v) && v.every(text)
+const object = v => v && typeof v === 'object' && !Array.isArray(v)
+const sha = v => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v)
+const normalize = path => path.replace(/^\.\//, '').replace(/\/$/, '')
+const validArea = path => text(path) && normalize(path).split('/').every(s => s && s !== '.' && s !== '..' && !/[*?\[\]\\]/.test(s))
+const inArea = (path, area) => path === area || path.startsWith(area + '/')
+const owns = (row, path) => validArea(path) && row.fileAreas.some(area => inArea(normalize(path), normalize(area)))
+const criteria = plan => (plan.acceptanceCriteria || []).map(c => c.requirement)
+const checkPlan = plan => {
+  if (!object(plan) || !Array.isArray(plan.modules) || !plan.modules.length ||
+    !plan.modules.every(m => object(m) && text(m.name) && texts(m.fileAreas) && m.fileAreas.length && m.fileAreas.every(validArea) &&
+      (m.isFoundation === undefined || typeof m.isFoundation === 'boolean') && (m.notes === undefined || text(m.notes)))) return 'malformed ownership rows'
+  if ((plan.acceptanceCriteria !== undefined && (!Array.isArray(plan.acceptanceCriteria) || !plan.acceptanceCriteria.every(c => object(c) && text(c.requirement) && text(c.specRef)))) ||
+    (plan.checks !== undefined && !texts(plan.checks)) ||
+    (!plan.checks?.length && (!criteria(plan).length || Object.keys(PLAN_FIELDS).some(k => k !== 'checks' && plan[k] === undefined))) ||
+    (plan.baseSha !== undefined && !sha(plan.baseSha)) || (plan.smallestPath !== undefined && !text(plan.smallestPath)) ||
+    ['reuses', 'newModulesOrState', 'exclusions'].some(k => plan[k] !== undefined && !texts(plan[k])) ||
+    (plan.estimate !== undefined && (!object(plan.estimate) || SIZE_KEYS.some(k => !Number.isSafeInteger(plan.estimate[k]) || plan.estimate[k] < 0)))) return 'malformed contract or missing acceptance criteria/checks'
+  if (plan.modules.some((row, i) => plan.modules.slice(0, i).some(other => row.name === other.name ||
+    row.fileAreas.map(normalize).some(a => other.fileAreas.map(normalize).some(b => inArea(a, b) || inArea(b, a)))))) return 'ownership rows overlap or have duplicate names'
+  return null
+}
+const dedupe = requests => [...new Map(requests.map(({ summary, evidence, recommend, blocks }) =>
+  [JSON.stringify([summary, evidence, recommend, blocks]), { summary, evidence, recommend, blocks }])).values()]
+
+if (stage === 'plan') {
+  if (!text(args?.prd)) return error('args.prd is required for planning')
+  phase('Decompose')
+  const backlog = await workflow('prd-decompose', { prd: args.prd, ...(args.codebase !== undefined ? { codebase: args.codebase } : {}) })
+  phase('Plan modules')
+  const proposal = await agent(
+    `Read-only: do not write any files, stage, commit or change the checkout. Read the spec ${JSON.stringify(args.prd)} and the code.
+     Run git rev-parse HEAD for baseSha. Propose the smallest working path, what it reuses, new modules or state and why,
+     deliberate exclusions and what happens instead, acceptance criteria with spec references and estimated added application,
+     test and generated lines. Use at most ${args.maxModules || 4} disjoint ownership rows with explicit repo-relative fileAreas
+     (literal files or directories). Put prerequisites in foundations, in dependency order; flag work omitted by this cap in exclusions.
+     Backlog tickets are suggestions, not requirements: ${JSON.stringify(backlog)}.
+     Return unsettled questions in decisionsNeeded with exact file:line or check receipt and concrete outcome.`,
+    { label: 'plan', agentType: 'reader', effort: 'high', schema: PLAN_SCHEMA },
+  )
+  if (!proposal) return error('no proposed plan returned')
+  const invalid = checkPlan(proposal.proposedPlan)
+  if (invalid) return error(`proposedPlan: ${invalid}`)
+  return { status: 'needs_plan_decision', proposedPlan: proposal.proposedPlan, decisionsNeeded: dedupe(proposal.decisionsNeeded) }
 }
 
-const IMPL_SCHEMA = {
-  type: 'object',
-  required: ['status', 'summary'],
-  properties: {
-    status: { enum: ['done', 'partial', 'blocked'] },
-    summary: { type: 'string' },
-    filesTouched: { type: 'array', items: { type: 'string' } },
-    blockers: { type: 'array', items: { type: 'string' } },
-  },
-}
-
-const VERIFY_SCHEMA = {
-  type: 'object',
-  required: ['passed', 'summary'],
-  properties: {
-    passed: { type: 'boolean' },
-    summary: { type: 'string' },
-    failures: { type: 'array', items: { type: 'string' } },
-  },
-}
-
-if (!args || !args.prd) {
-  return { error: 'feature-factory requires args: { prd }. Optional: { codebase, maxModules, review }' }
-}
-const maxModules = (args && args.maxModules) || 4
-const reviewMode = args.review === undefined ? 'per-module' : args.review
-if (!['per-module', 'final', 'none'].includes(reviewMode)) {
-  return { error: 'feature-factory args.review must be "per-module", "final" or "none"' }
-}
-
-// ---------------------------------------------------------------------------
-// Phase 1: Decompose — the first child workflow. Its structured return
-// (tickets with acceptance criteria, lanes, dependencies) IS our input; we
-// never re-read the PRD here. Guard the result like any agent(): a child can
-// fail, and a conductor that assumes success fabricates one.
-// ---------------------------------------------------------------------------
-
-phase('Decompose')
-
-const backlog = await workflow('prd-decompose', { prd: args.prd, codebase: args.codebase })
-
-if (!backlog || !backlog.tickets || backlog.tickets.length === 0) {
-  return { backlog: null, modules: [], verification: null, deferred: [], notes: 'prd-decompose returned no tickets — nothing to build.' }
-}
-log(`Backlog: ${backlog.tickets.length} tickets. ${backlog.coverage || ''}`)
-
-// ---------------------------------------------------------------------------
-// Phase 2: Plan modules — the glue only the conductor can supply. Disjoint
-// fileAreas are what make Phase 3's parallel builders safe in one shared
-// tree (same rule as api-migration: disjointness by construction beats
-// worktree machinery, and reviews need the diffs in the main tree anyway).
-// ---------------------------------------------------------------------------
-
-phase('Plan modules')
-
-const plan = await agent(
-  `Group this backlog into at most ${maxModules} implementation modules for
-   parallel builders working in ONE shared checkout.
-   Tickets: ${JSON.stringify(backlog.tickets, null, 2)}
-   Sequencing notes: ${backlog.sequencing || 'none'}
-   Rules: every module owns explicit fileAreas and NO two modules may overlap —
-   shared scaffolding (schemas, types, config, migrations) goes into a single
-   foundation module others build on. Respect ticket dependsOn edges: a ticket
-   may not land in a module that builds before its dependency's module. Tickets
-   that fit no slot go in deferred (do not silently drop any id).`,
-  { label: 'plan', effort: 'high', schema: MODULES_SCHEMA },
-)
-
-if (!plan || plan.modules.length === 0) {
-  return { backlog, modules: [], verification: null, deferred: [], notes: 'Module planning failed — backlog produced but nothing implemented.' }
-}
-const foundations = plan.modules.filter(m => m.isFoundation)
-const features = plan.modules.filter(m => !m.isFoundation)
-log(`${plan.modules.length} modules (${foundations.length} foundation), ${(plan.deferred || []).length} tickets deferred`)
-
-// ---------------------------------------------------------------------------
-// Phase 3: Implement — foundations sequentially (everything depends on them),
-// then feature modules in parallel (disjoint by construction). Builders run
-// only narrow checks; the global gate is Phase 5's job.
-// ---------------------------------------------------------------------------
-
+const plan = args.approvedPlan
+const invalid = checkPlan(plan)
+if (invalid) return error(`args.approvedPlan: ${invalid}`)
+const contract = JSON.stringify(plan)
+const guard = `The lead-approved plan is the contract: ${contract}.
+   If it leaves a decision open or a change would add unnecessary scope or complexity, build only the simplest approved version
+   and return decisionsNeeded with exact file:line or check receipt and the concrete outcome. Do not reinterpret the plan or widen it.`
+const measure = args.sizeReceipt !== false
 phase('Implement')
-
-const ticketById = new Map(backlog.tickets.map(t => [t.id, t]))
-const buildModule = (m) => agent(
-  `Implement the "${m.name}" module. You own ONLY these file areas: ${m.fileAreas.join(', ')}
-   — do not touch files outside them (another builder owns those).
-   Tickets, in order: ${JSON.stringify(m.ticketIds.map(id => ticketById.get(id)).filter(Boolean), null, 2)}
-   ${m.notes || ''}
-   Satisfy each ticket's acceptance criteria. Match the codebase's existing
-   conventions. Run only narrow checks (compile the touched files, run directly
-   related tests) — a global verifier runs later. Report honestly: "partial"
-   with blockers beats a hollow "done".`,
-  { label: `build:${m.name}`, phase: 'Implement', schema: IMPL_SCHEMA },
-).then(r => ({ module: m, impl: r }))
-
+const base = plan.baseSha || (measure ? (await agent('Read-only: run git rev-parse HEAD and return its SHA as head.',
+  { label: 'base', agentType: 'reader', schema: { type: 'object', required: ['head'], properties: { head: SHA } } }))?.head : null)
+const baseSha = sha(base) ? base : null
+const buildModule = module => agent(
+  `Implement only the approved "${module.name}" row and its applicable acceptance criteria/checks.
+   You own ONLY these file areas: ${module.fileAreas.join(', ')}. Do not touch other files or commit.
+   ${module.notes || ''}
+   ${guard}
+   Run narrow checks; return status, summary, and decisionsNeeded (empty if none).`,
+  { label: `build:${module.name}`, phase: 'Implement', schema: IMPL_SCHEMA },
+).then(impl => ({ module, impl }))
 const built = []
-for (const f of foundations) {
-  built.push(await buildModule(f)) // sequential: parallel features build on this
-}
-if (budget.total && budget.remaining() < 80_000) {
-  log('Budget low after foundations — deferring feature modules and reviews')
-} else {
-  built.push(...(await parallel(features.map(m => () => buildModule(m)))).filter(Boolean))
-}
-
+// sequential: approved foundation rows run in dependency order.
+for (const row of plan.modules.filter(m => m.isFoundation)) built.push(await buildModule(row))
+if (!budget.total || budget.remaining() >= 80_000) {
+  built.push(...(await parallel(plan.modules.filter(m => !m.isFoundation).map(m => () => buildModule(m)))).filter(Boolean))
+} else log('Budget low after foundations — deferring remaining modules')
 const implemented = built.filter(b => b.impl && b.impl.status !== 'blocked')
-const blocked = built.filter(b => !b.impl || b.impl.status === 'blocked')
-log(`${implemented.length}/${plan.modules.length} modules implemented${blocked.length ? `; blocked: ${blocked.map(b => b.module.name).join(', ')}` : ''}`)
-
-// ---------------------------------------------------------------------------
-// Phase 4: Review — one deep-code-review CHILD per implemented module, run
-// concurrently (children share the run's concurrency cap; the harness
-// interleaves their agents). Each child gets a target scoped to the module's
-// file areas, and returns adversarially-verified findings — the conductor
-// trusts the child's verification and never re-litigates it.
-// ---------------------------------------------------------------------------
+const decisions = built.flatMap(b => b.impl?.decisionsNeeded || [])
 
 phase('Review')
-
-// review "final" runs one child over every implemented module and assigns each
-// confirmed finding back to the module that owns its file, so the module-scoped
-// repairs below work unchanged. A file belongs to an area only on a directory
-// boundary or a glob match; findings outside every module are reported, never
-// handed to a repair agent whose scope excludes the file.
-const normalizePath = (path) => String(path || '').trim().replace(/^\.\//, '')
-const inArea = (file, area) => {
-  const path = normalizePath(file), pattern = normalizePath(area)
-  if (!pattern) return false
-  if (!/[*?]/.test(pattern)) {
-    const dir = pattern.replace(/\/+$/, '')
-    return path === dir || path.startsWith(dir + '/')
+const review = rows => workflow('deep-code-review', {
+  target: `the candidate changes (include non-ignored untracked files) under these paths only: ${rows.flatMap(b => b.module.fileAreas).join(', ')}${baseSha ? `, relative to ${baseSha}` : ''}`,
+  contract: plan,
+})
+const reviews = reviewMode === 'per-module' ? await parallel(implemented.map(b => async () => ({ rows: [b], result: await review([b]) })))
+  : reviewMode === 'final' && implemented.length ? [{ rows: implemented, result: await review(implemented) }] : []
+const authorized = [...criteria(plan), ...(plan.checks || []), plan.smallestPath, ...(plan.exclusions || []),
+  ...(plan.reuses || []), ...(plan.newModulesOrState || []), ...plan.modules.map(m => m.notes)].filter(text)
+const fixes = new Map(), unresolvedFindings = []
+let incompleteReview = false
+for (const entry of reviews) {
+  const result = entry?.result
+  if (!result || result.reviewIncomplete) incompleteReview = true
+  unresolvedFindings.push(...(result?.unresolved || []))
+  for (const finding of result?.confirmed || []) {
+    const owner = entry.rows.find(b => owns(b.module, finding.file))?.module
+    const v = finding.verdict
+    if (owner && v.inContract && v.recommend === 'fix' && authorized.includes(v.requirement) &&
+        v.fixPaths?.length && v.fixPaths.every(p => owns(owner, p))) {
+      fixes.set(owner, [...(fixes.get(owner) || []), finding])
+    } else {
+      decisions.push({ summary: finding.title,
+        evidence: `${v.receipt?.trim() || `${finding.file}:${finding.line}`} — ${finding.failureScenario}`,
+        recommend: v.recommend === 'fix' && (!owner || v.inContract) ? 'replan' : v.recommend, blocks: v.inContract })
+    }
   }
-  const source = pattern.split(/(\*\*\/?|\*|\?)/).map(part =>
-    part === '**/' ? '(?:.*/)?' : part === '**' ? '.*' : part === '*' ? '[^/]*' : part === '?' ? '[^/]'
-      : part.replace(/[.+^${}()|[\]\\]/g, '\\$&'),
-  ).join('')
-  return new RegExp('^' + source + '$').test(path)
 }
-const ownerOf = (file) => {
-  const owned = implemented.find(b => b.module.fileAreas.some(area => inArea(file, area)))
-  return owned ? owned.module : null
-}
-let reviews = []
-let unassignedFindings = []
-if (reviewMode === 'per-module') {
-  reviews = (await parallel(implemented.map(b => () =>
-    workflow('deep-code-review', {
-      target: `the uncommitted working-tree changes under these paths only: ${b.module.fileAreas.join(', ')}`,
-    }).then(r => ({ module: b.module, review: r })),
-  ))).filter(Boolean)
-} else if (reviewMode === 'final' && implemented.length > 0) {
-  const whole = await workflow('deep-code-review', {
-    target: `the uncommitted working-tree changes under these paths only: ${implemented.flatMap(b => b.module.fileAreas).join(', ')}`,
-  })
-  reviews = implemented.map(b => ({
-    module: b.module,
-    review: whole ? { ...whole, confirmed: (whole.confirmed || []).filter(f => ownerOf(f.file) === b.module) } : null,
-  }))
-  unassignedFindings = whole ? (whole.confirmed || []).filter(f => !ownerOf(f.file)) : []
-}
-
-const withFindings = reviews.filter(r => r.review && r.review.confirmed && r.review.confirmed.length > 0)
-log(`Reviews (${reviewMode}): ${reviews.length} modules reviewed, ${withFindings.length} with confirmed findings`)
-
-// ---------------------------------------------------------------------------
-// Phase 5: Stabilize — module-scoped repairs for confirmed findings (already
-// adversarially verified by the child — repair, don't re-judge), then one
-// global verify with an honest exit.
-// ---------------------------------------------------------------------------
 
 phase('Stabilize')
+const repairs = await parallel([...fixes].map(([owner, findings]) => () => agent(
+  `Repair only these verified violations in ${owner.name}: ${JSON.stringify(findings)}.
+   Make the smallest fix within ${owner.fileAreas.join(', ')} without committing. ${guard}
+   Run narrow checks; return status, summary, and decisionsNeeded (empty if none).`,
+  { label: `repair:${owner.name}`, phase: 'Stabilize', schema: IMPL_SCHEMA },
+)))
+decisions.push(...repairs.flatMap(r => r?.decisionsNeeded || []))
+const hasBudget = () => !budget.total || budget.remaining() > 0
+const verification = hasBudget() ? await agent(
+  `Verification only; do not fix anything. Run the approved acceptance checks and the repository build/typecheck and test suite.
+   Assess the exact lead-approved contract: ${contract}. Report pass/fail with concrete evidence and failures by root cause.`,
+  { label: 'verify', phase: 'Stabilize', agentType: 'verifier', schema: VERIFY_SCHEMA },
+) : null
 
-await parallel(withFindings.map(r => () =>
-  agent(
-    `Fix these confirmed code-review findings in the "${r.module.name}" module
-     (file areas: ${r.module.fileAreas.join(', ')} — stay inside them).
-     Findings (already adversarially verified — do not re-litigate, fix):
-     ${JSON.stringify(r.review.confirmed, null, 2)}
-     Run only the narrow checks for what you change.`,
-    { label: `repair:${r.module.name}`, phase: 'Stabilize' },
-  ),
-))
-
-const verification = await agent(
-  `Global verification: run this repository's build/typecheck and full test
-   suite (find the commands). The changes implement: ${JSON.stringify(plan.modules.map(m => m.name))}.
-   Report pass/fail with failures clustered by root cause. Do not fix anything.`,
-  { label: 'verify', phase: 'Stabilize', schema: VERIFY_SCHEMA },
-)
-
+let sizeReceipt
+if (measure) {
+  const receipt = baseSha && hasBudget() ? await agent(
+    `Read-only size measurement. Run git rev-parse HEAD, then git diff --numstat --no-renames -z ${baseSha} -- to include
+     committed, staged and unstaged changes relative to the base. List untracked non-ignored paths with git ls-files
+     --others --exclude-standard -z and count them using git diff --no-index --numstat -z -- /dev/null <path>.
+     Report numstat additions by path: binary (-/-, added 0), or classify by repository conventions (generated, then test,
+     then application, else unclassified). Hash the corresponding binary patch including untracked files with git hash-object
+     --stdin for diffHash. Report any new persistence or coordination, or 'none'. Do not invent unavailable measurements.`,
+    { label: 'size-receipt', phase: 'Stabilize', agentType: 'reader', schema: RECEIPT_SCHEMA },
+  ) : null
+  const measured = sha(receipt?.head) && sha(receipt?.diffHash) ? receipt : null
+  const added = measured && Object.fromEntries(SIZE_KEYS.map(k => [k, measured.paths.filter(p => p.kind === k).reduce((n, p) => n + p.added, 0)]))
+  sizeReceipt = { baseSha, candidate: measured ? { head: measured.head, diffHash: measured.diffHash } : null,
+    added: added || null, estimate: plan.estimate || null,
+    delta: added && plan.estimate ? Object.fromEntries(SIZE_KEYS.map(k => [k, added[k] - plan.estimate[k]])) : null,
+    unclassifiedPaths: measured ? measured.paths.filter(p => p.kind === 'unclassified').map(p => p.path) : null,
+    binaryPaths: measured ? measured.paths.filter(p => p.kind === 'binary').map(p => p.path) : null,
+    persistenceOrCoordination: measured?.persistenceOrCoordination || null }
+}
+const decisionsNeeded = dedupe(decisions)
+const pending = plan.modules.filter(m => !built.some(b => b.module === m)).map(m => m.name)
+const verified = verification?.passed === true
 return {
-  backlog: { tickets: backlog.tickets.length, coverage: backlog.coverage, openQuestions: backlog.openQuestions },
+  status: !verified || pending.length || built.some(b => b.impl?.status !== 'done') || repairs.some(r => r?.status !== 'done') ||
+    incompleteReview || unresolvedFindings.length || decisionsNeeded.some(d => d.blocks) ? 'partial' : 'complete',
   review: reviewMode,
-  modules: built.map(b => ({
-    name: b.module.name,
-    status: b.impl ? b.impl.status : 'error',
-    summary: b.impl ? b.impl.summary : null,
-    reviewFindings: (reviews.find(r => r.module.name === b.module.name) || {}).review?.confirmed?.length ?? null,
-  })),
-  verification: verification ? verification.summary : 'verifier unavailable',
-  deferred: plan.deferred || [],
-  unassignedFindings,
-  notes: [
-    blocked.length ? `Blocked modules need attention: ${blocked.map(b => b.module.name).join(', ')}.` : null,
-    unassignedFindings.length ? `${unassignedFindings.length} confirmed review finding(s) are outside every module's file areas and were not repaired; see unassignedFindings.` : null,
-    verification && !verification.passed ? 'Global verification failed — see verification; a follow-up stabilize run or human review is needed.' : null,
-  ].filter(Boolean).join(' ') || 'All modules implemented, reviewed, and verified.',
+  modules: built.map(({ module, impl }) => ({ name: module.name, status: impl?.status || 'error', summary: impl?.summary || null })),
+  deferred: pending,
+  verification: verification?.summary || 'verifier unavailable', verified,
+  unresolvedFindings, reviewIncomplete: incompleteReview, decisionsNeeded,
+  ...(measure ? { sizeReceipt } : {}),
 }

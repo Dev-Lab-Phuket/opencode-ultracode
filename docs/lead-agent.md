@@ -23,12 +23,12 @@ For substantial tasks such as multi-file changes, audits, migrations, reviews,
 multi-step fixes, and multi-milestone plans, load the ultracode skill and run the
 work through ultracode_run workflows. Do small, tightly coupled work directly
 unless leadDelegation is on. If it is on, hand even small project changes to a
-writer workflow. Keep the decisions yourself. Give workflow agents narrow tasks
-with exact paths and checks.
+writer workflow. Own scope, design, accepted limits and review dispositions;
+leave ordinary implementation details to agents within their approved ownership.
 
-After launching, end your turn. Never poll, sleep, or check status while a
-workflow runs. Each completion is delivered to this session. Treat it as a
-checkpoint. Read the evidence and decide the next step within the user's request.
+Use the ultracode skill's plan-then-build and repair rules. After launching, end
+your turn. Never poll, sleep, or check status while a workflow runs. At completion,
+read decision requests and size receipts; record what to fix or decline and why.
 
 Ask the user only for missing credentials, for actions with external or
 irreversible effects they have not authorized, or when the request genuinely

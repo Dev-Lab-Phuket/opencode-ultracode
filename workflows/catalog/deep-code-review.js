@@ -17,7 +17,7 @@
  *   - As a nightly gate on a shared integration branch
  *
  * ARGS
- *   { target?: string, dimensions?: string[] }
+ *   { target?: string, dimensions?: string[], contract?: object | string }
  *   - target: what to review, in plain language or git terms. Examples:
  *       "HEAD~3..HEAD", "the diff between main and feature/auth",
  *       "uncommitted changes". Default: uncommitted changes, falling back
@@ -30,7 +30,7 @@
  *     findings from different dimensions are merged BEFORE the expensive
  *     verification pass (the one case where a barrier beats a pipeline)
  *   - Adversarial verification: every finding faces a skeptic prompted to
- *     refute it, with a default-to-refuted bias
+ *     refute it; unresolved claims are reported separately
  *   - Structured output schemas at every agent boundary
  *
  * COST PROFILE
@@ -95,7 +95,7 @@ const VERDICT_SCHEMA = {
   type: 'object',
   required: ['refuted', 'reasoning'],
   properties: {
-    refuted: { type: 'boolean' },
+    refuted: { enum: [true, false, null] },
     reasoning: { type: 'string' },
     adjustedSeverity: { enum: ['critical', 'high', 'medium', 'low'] },
   },
@@ -137,6 +137,18 @@ const ALL_DIMENSIONS = [
 
 phase('Scope')
 
+const contract = args?.contract
+const contractContext = contract === undefined ? '' : `\n     Approved contract (requirements, acceptance criteria, design and ownership): ${JSON.stringify(contract)}`
+const verdictSchema = !contractContext ? VERDICT_SCHEMA : {
+  ...VERDICT_SCHEMA,
+  required: [...VERDICT_SCHEMA.required, 'inContract', 'recommend'],
+  properties: { ...VERDICT_SCHEMA.properties,
+    inContract: { type: 'boolean' }, recommend: { enum: ['fix', 'decline', 'replan'] },
+    // Only findings with a verified contract link and an owner-local fix can be repaired automatically.
+    requirement: { type: 'string' }, fixPaths: { type: 'array', items: { type: 'string' } }, receipt: { type: 'string' },
+  },
+}
+
 const target = (args && args.target) ||
   'the uncommitted working-tree changes (staged and unstaged); if the working tree is clean, review the most recent commit instead'
 
@@ -149,7 +161,7 @@ const scope = await agent(
 )
 
 if (!scope || scope.files.length === 0) {
-  return { target, confirmed: [], rejected: [], report: 'Nothing to review: no diff found for the given target.' }
+  return { target, confirmed: [], rejected: [], unresolved: [], reviewIncomplete: !scope, report: scope ? 'Nothing to review: no diff found for the given target.' : 'Review incomplete: scope unavailable.' }
 }
 log(`Reviewing ${scope.files.length} files: ${scope.summary}`)
 
@@ -173,7 +185,7 @@ const reviews = await parallel(wanted.map(dim => () =>
      Change summary: ${scope.summary}
      Risk notes: ${scope.riskNotes || 'none'}
 
-     Your charter: ${dim.charter}
+     Your charter: ${dim.charter}${contractContext}
 
      Read the diff and enough surrounding code to judge it in context. Report only
      findings inside your charter, each with concrete evidence and a failure
@@ -198,15 +210,16 @@ for (const review of reviews.filter(Boolean)) {
 const deduped = [...byKey.values()]
 log(`${reviews.filter(Boolean).flatMap(r => r.findings).length} raw findings -> ${deduped.length} after dedupe`)
 
+const reviewIncomplete = reviews.some(r => !r)
 if (deduped.length === 0) {
-  return { target, confirmed: [], rejected: [], report: `Reviewed ${scope.files.length} files across ${wanted.length} dimensions. No findings.` }
+  return { target, confirmed: [], rejected: [], unresolved: [], reviewIncomplete,
+    report: reviewIncomplete ? 'Review incomplete: some dimensions did not return.' : `Reviewed ${scope.files.length} files across ${wanted.length} dimensions. No findings.` }
 }
 
 // ---------------------------------------------------------------------------
 // Phase 3: Verify — one adversarial skeptic per finding, all concurrent.
-// The skeptic's job is to REFUTE, with a default-to-refuted bias: a finding
-// survives only if it withstands someone actively trying to kill it. This is
-// what keeps plausible-but-wrong findings out of the report.
+// A finding is confirmed only if it survives the skeptic's attempt to refute
+// it. An unavailable or inconclusive verdict is unresolved, not refuted.
 // ---------------------------------------------------------------------------
 
 phase('Verify')
@@ -219,21 +232,30 @@ const verified = await parallel(deduped.map(f => () =>
      Location: ${f.file}${f.line ? ':' + f.line : ''}
      Evidence: ${f.evidence}
      Failure scenario: ${f.failureScenario}
-     Diff under review: ${scope.diffCommand}
+     Diff under review: ${scope.diffCommand}${contractContext}
 
      Read the actual code. Check whether the failure scenario can really occur:
      look for guards the reviewer missed, callers that make the input impossible,
-     tests that already cover it. If you cannot demonstrate the claim holds
-     against your best refutation attempt, mark it refuted — when uncertain,
-     refute. If it survives, you may adjust the severity in either direction.`,
-    { label: `verify:${f.file.split('/').pop()}`, effort: 'high', schema: VERDICT_SCHEMA },
+     tests that already cover it. Set refuted to true only with evidence against the claim,
+     null if unresolved, or false if confirmed. Adjust severity if needed.${contractContext ? `
+     For a confirmed claim, cite the specific approved requirement or acceptance
+     criterion it violates (or the provision forbidding the concrete harm) in
+     requirement as an exact copy of the approved field text. Set inContract accordingly.
+     Recommend fix only if the smallest fix stays within the approved design and the finding owner's files; list all
+     required fixPaths. Otherwise recommend decline or replan. Supply the exact check and outcome in receipt
+     if the claim has no exact file:line. If neither is available, mark unresolved. Severity is not authorization.` : ''}`,
+    { label: `verify:${f.file.split('/').pop()}`, effort: 'high', schema: verdictSchema },
   ).then(v => ({ ...f, verdict: v })),
 ))
 
-const survivors = verified.filter(Boolean).filter(f => f.verdict && !f.verdict.refuted)
+const resolvedFinding = f => f?.verdict && f.verdict.refuted !== null &&
+  (!contractContext || f.verdict.refuted || f.line > 0 || f.verdict.receipt?.trim())
+const unresolved = deduped.flatMap((f, i) => resolvedFinding(verified[i]) ? [] : [verified[i] || f])
+const resolved = verified.filter(resolvedFinding)
+const survivors = resolved.filter(f => !f.verdict.refuted)
   .map(f => ({ ...f, severity: f.verdict.adjustedSeverity || f.severity }))
-const rejected = verified.filter(Boolean).filter(f => f.verdict && f.verdict.refuted)
-log(`${survivors.length} findings confirmed, ${rejected.length} refuted`)
+const rejected = resolved.filter(f => f.verdict.refuted)
+log(`${survivors.length} findings confirmed, ${rejected.length} refuted, ${unresolved.length} unresolved`)
 
 // ---------------------------------------------------------------------------
 // Phase 4: Synthesize — one agent turns confirmed findings into a report a
@@ -243,8 +265,9 @@ log(`${survivors.length} findings confirmed, ${rejected.length} refuted`)
 
 phase('Synthesize')
 
+const incomplete = [reviewIncomplete ? 'Some dimensions did not return.' : '', unresolved.length ? `${unresolved.length} finding(s) remain unresolved.` : ''].filter(Boolean).join(' ')
 const report = survivors.length === 0
-  ? `Reviewed ${scope.files.length} files across ${wanted.length} dimensions. ${deduped.length} candidate findings were all refuted under adversarial verification.`
+  ? `${rejected.length} candidate finding(s) refuted; none confirmed.`
   : await agent(
       `Write a code-review report in markdown for this change: ${scope.summary}
        Confirmed findings (already adversarially verified — do not re-litigate):
@@ -259,5 +282,6 @@ return {
   target,
   confirmed: survivors.sort((a, b) => SEV_RANK[a.severity] - SEV_RANK[b.severity]),
   rejected: rejected.map(f => ({ title: f.title, file: f.file, why: f.verdict.reasoning })),
-  report,
+  unresolved, reviewIncomplete,
+  report: [report, incomplete].filter(Boolean).join('\n\n'),
 }

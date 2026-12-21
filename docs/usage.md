@@ -6,4 +6,4 @@ Launches return at once and the run continues in the background. Each run appear
 
 Use the sidebar for progress and pause/resume/stop. Use `ultracode_control` for run listing, status and inspection. No `/uc` command or session mode is registered; saved-workflow commands and `/wf-list`, `/wf-explain`, `/wf-export` remain available.
 
-For multi-milestone work the lead runs roadmap-plan, then each milestone on its own branch through the unmodified feature-factory workflow, validates and commits locally. Independent milestones run in parallel in linked worktrees; a milestone that depends on several starts from a local merge of their branches. Fix workflows bound their own loops; the lead relaunches targeted fixes only while they make progress, then commits unstable and continues.
+For non-routine work, the lead runs [a read-only plan, then a separate approved build](workflows.md#plan-then-build). Routine work uses a short charter instead. For [multi-milestone work](workflows.md#multi-milestone-implementation), the lead leaves planning unbound and binds builds to milestones; only final acceptance verifies them.
