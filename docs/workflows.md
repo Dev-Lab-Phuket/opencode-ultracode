@@ -55,19 +55,26 @@ Dismissal never deletes runs, attempts, artifacts, worktrees, branches or roadma
 
 Use `ultracode_control` actions `list`, `explain`, `export` and `lint` to discover and export reference workflows. Write project or personal workflow files directly to save reusable scripts.
 
-The package ships 26 MIT-licensed reference workflows in workflows/catalog, including its LICENSE. All are unmodified except feature-factory, which adds a `review` argument: `"per-module"` (default, the original behaviour) runs one deep-code-review child per module; `"final"` runs one review of the whole change and routes each confirmed finding to the module that owns its file; `"none"` skips review and keeps the global verification. Per-module review suits weaker implementer models, which make more mistakes per module; `"final"` is cheaper when implementers are strong. Project and personal workflows override built-ins. Export a built-in to the invoking project before editing.
+The package ships 26 MIT-licensed workflows in `workflows/catalog`, including its LICENSE. Project and personal workflows override built-ins. Export a built-in to the invoking project before editing.
+
+### Plan, then build
+
+For non-routine work, use two runs whether the workflow is built-in or custom. For `feature-factory`, launch with `{prd}` (`stage:"plan"` by default). The read-only run returns `needs_plan_decision`, a `proposedPlan` and `decisionsNeeded`; derived tickets are suggestions. Approve or trim it against the spec, then launch separately with `{stage:"build", approvedPlan}`. Routine work skips planning and passes a short charter with ownership and checks. A bare retry reuses old args; it is not approval. See [catalog arguments](configuration.md#catalog-workflow-arguments).
+
+The approved plan is the contract. Build only its rows and follow the [repair and decision request rules](../skills/ultracode/references/proportionate-code.md#review-and-repair). This is a workflow convention, not runtime enforcement or authenticated approval.
+
+`feature-factory` `review` controls breadth, not authority: `"per-module"` (default), `"final"` (one whole-change review) or `"none"` (skip review, keep global verification). `deep-code-review` can carry the approved contract to reviewers and the skeptic. `sdlc-orchestrator` forwards `stage` and `approvedPlan` to the feature-factory handoff. Feed a plan result back as `completed.implement` to get an `implement` checkpoint with reason `handoff`, the proposed plan and its decisions, without marking implementation complete.
+
+`dependency-upgrade` returns `unstable` with `stopReason: "no_progress"` when consecutive verifications see both the same candidate and the same normalized failures. It re-verifies after the final fix; `rounds` counts repair rounds and `remaining` reflects the last verification. Use the same [stop rule](../skills/ultracode/references/patterns.md) in custom repairs.
 
 Native role permissions, launch checks, model selection, durable completion and concurrent-worktree behavior are unchanged. See [Configuration](configuration.md) and [Controls](controls.md).
 
 ## Multi-milestone implementation
 
-Run roadmap-plan once. Milestone `dependsOn` edges, checked against the code, decide the order. For each milestone the lead creates a local branch from its start point, runs unmodified feature-factory with its PRD/tickets, inspects the result and commits locally (lead or writer agent). Never push. There is no fixed relaunch count: relaunch targeted fix workflows only while each attempt makes progress, then preserve an unstable checkpoint and close the unresolved prerequisite before dependent work. Only independent ready tracks can continue; a verification-first request also fences those until the selected backlog is verified.
+Run roadmap-plan once. Milestone `dependsOn` edges, checked against the code, decide the order. Keep plan-only runs unbound; bind the approved build and any repairs to `milestoneId`. Commit locally (lead or writer agent); never push. Only final acceptance evidence verifies a milestone. Stop relaunching when both the candidate and normalized failures repeat; one recheck is fine after a specific recorded environment fix. Preserve an unstable checkpoint and close the unresolved prerequisite before dependent work. Only independent ready tracks can continue; a verification-first request also fences those until the selected backlog is verified.
 
 - **Start point.** The base branch for a milestone with no dependencies; its dependency's verified branch/commit for one dependency; and for several, a local `--no-ff` merge of every verified dependency branch. All transitive prerequisites must be verified before a dependent launch. Verified commits are never rebased or squashed.
 - **Parallel tracks.** Independent chains run at the same time, each in its own prepared linked worktree passed to `ultracode_run` as `workspace`, so each run edits and verifies its own branch. The lead runs 2-3 tracks by default and fewer when checks share scarce local resources. Milestones that heavily edit the same files stay in one track.
-- **Proportionate fixes.** Critical and high review findings are fixed. For medium and low findings the lead prefers refusing safely, an existing stronger downstream check or a documented known limit, and reports them as deferred. A fix that would add a protocol, locking or multiplied I/O first needs a simpler invariant at a boundary. The built-in feature-factory repairs every confirmed finding, so the lead states this rule and accepted limits in the milestone PRD.
-- **Briefs.** When a unit halts because its instructions contradict the code or themselves, the lead rewrites the brief from the current code and acceptance criteria rather than appending corrections.
-
 
 Milestone implementation launches enforce verified transitive prerequisites. Persist a user request to verify existing work first with roadmap `progression.verifyExistingFirst`; do not keep it only in conversation. Pending targets block further implementation across independent tracks too. Bound `roadmapIntent:"verification"` and `"repair"` allow eligible corrective work without granting downstream implementation permission. See [durable progression policy](../skills/ultracode/references/roadmaps.md#durable-progression-policy).
 

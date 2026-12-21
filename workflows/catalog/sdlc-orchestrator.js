@@ -28,7 +28,8 @@
  *     first checkpoint and shows you the whole tailored stage plan
  *
  * ARGS
- *   { goal?, state?, answers?, inputs?, completed?, autoApprove?, plan? }
+ *   { goal?, state?, answers?, inputs?, completed?, autoApprove?, plan?, stage?, approvedPlan? }
+ *   - stage and approvedPlan: passed through to the feature-factory handoff
  *   - goal: what you're building (required on the FIRST call)
  *   - state: the object THIS workflow returned last time — pass it back verbatim
  *     to resume (omit on the first call)
@@ -102,6 +103,7 @@ if (!args || (!args.goal && !args.state)) {
 // ---------------------------------------------------------------------------
 
 const P = (state) => state.paths || {}
+const implementationArgs = s => Object.fromEntries(['stage', 'approvedPlan'].filter(k => s[k] !== undefined).map(k => [k, s[k]]))
 const STAGES = [
   { key: 'requirements', kind: 'run', workflow: 'requirements-to-prd', produces: 'prd',
     argsFrom: (s) => ({ input: (s.inputs && s.inputs.requirements) || s.goal, product: s.goal, answers: s.answers && s.answers.requirements, out: P(s).prd || 'docs/prd.md' }) },
@@ -116,7 +118,7 @@ const STAGES = [
     appliesIf: (s) => s.flags && s.flags.greenfield,
     argsFrom: (s) => ({ spec: P(s).spec || 'docs/spec.md', apply: true }) },
   { key: 'implement', kind: 'handoff', ref: 'feature-factory', produces: 'implementation',
-    hint: (s) => ({ prd: P(s).spec || 'docs/spec.md', codebase: '.' }),
+    hint: (s) => ({ prd: P(s).spec || 'docs/spec.md', codebase: '.', ...implementationArgs(s) }),
     why: 'feature-factory is a conductor (it composes prd-decompose + deep-code-review per module). It must run as its own top-level workflow, and completing a build is the checkpoint before QA.' },
   { key: 'qa', kind: 'run', workflow: 'acceptance-qa-batch', produces: 'qa',
     argsFrom: (s) => ({ tickets: P(s).backlog || 'docs/backlog.md', scope: '.' }) },
@@ -136,7 +138,9 @@ const stageByKey = new Map(STAGES.map(s => [s.key, s]))
 // resume we trust the state the caller passed back.
 // ---------------------------------------------------------------------------
 
-let state = args.state || null
+const buildArgs = implementationArgs(args)
+let state = args.state ? { ...args.state, ...buildArgs, artifacts: { ...args.state.artifacts },
+  paths: { ...args.state.paths }, log: [...args.state.log] } : null
 
 if (!state) {
   phase('Intake')
@@ -168,6 +172,7 @@ if (!state) {
     cursor: Math.max(0, planned.indexOf(intake.entryStage)),
     artifacts: {},
     log: [`intake: ${intake.rationale || 'plan tailored'}`],
+    ...buildArgs,
   }
 
   if (args.plan) {
@@ -184,10 +189,16 @@ if (!state) {
   }
 }
 
+// Only a completed build satisfies the implementation handoff.
+const implementation = args.completed?.implement
+const implementationComplete = implementation && typeof implementation === 'object' && !Array.isArray(implementation) && implementation.status === 'complete'
+const implementationProposal = implementation?.status === 'needs_plan_decision' ? implementation : null
+const implementationReported = Object.hasOwn(args.completed || {}, 'implement')
 // Merge in anything the caller resolved since last time.
 if (args.answers) state.answers = { ...state.answers, ...args.answers }
 if (args.completed) {
   for (const [k, v] of Object.entries(args.completed)) {
+    if (k === 'implement' && !implementationComplete) continue
     state.artifacts[k] = v
     if (v && v.path) state.paths[stageByKey.get(k)?.produces || k] = v.path
     state.log.push(`handoff completed: ${k}`)
@@ -214,14 +225,20 @@ while (state.cursor < state.plan.length) {
   }
 
   // Budget guard between stages — child workflows are expensive.
-  if (budget.total && budget.remaining() < 120_000) {
+  if (budget.total && budget.remaining() < 120_000 && !(stage.key === 'implement' && implementationReported)) {
     return checkpoint('budget', stage, { message: `Paused before "${stage.key}" — token budget low (${Math.round(budget.remaining() / 1000)}k left). Re-invoke with more budget to continue.` })
   }
 
   // HANDOFF: a conductor stage the session must run itself (nesting rule).
   if (stage.kind === 'handoff') {
+    const proposal = stage.key === 'implement' && implementationProposal
+    const incomplete = stage.key === 'implement' && implementationReported && !proposal
     return checkpoint('handoff', stage, {
-      message: `Run "${stage.ref}" as its own top-level workflow, then re-invoke sdlc-orchestrator with args.completed = { "${stage.key}": { path, summary } }.`,
+      ...(proposal ? { proposedPlan: proposal.proposedPlan, decisionsNeeded: proposal.decisionsNeeded } : {}),
+      ...(incomplete ? { implementation, summary: 'Implementation did not return a complete build.' } : {}),
+      message: stage.key === 'implement'
+        ? 'Run feature-factory separately; approve or trim any proposal before a build. Return the completed build as args.completed.implement.'
+        : `Run "${stage.ref}" as its own top-level workflow, then re-invoke sdlc-orchestrator with args.completed = { "${stage.key}": { path, summary } }.`,
       runThisNext: { workflow: stage.ref, args: stage.hint(state) },
       why: stage.why,
     })
