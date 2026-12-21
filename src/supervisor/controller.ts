@@ -105,6 +105,8 @@ export class Controller {
    this.store.db.query('INSERT OR REPLACE INTO attempt_results VALUES(?,?,?,?)').run(row.attempt_id,row.run_id,ref.hash,ref.bytes);
    this.store.event(row.run_id,'AttemptSettled',{ordinal:row.ordinal,attemptId:row.attempt_id,...ref});
    recordVerification(this.store,row.run_id,value,'agent-'+row.ordinal);
+   // An unreleased blob alone would be replayed as an ordinary result after a crash.
+   if(failure){this.store.db.query("UPDATE runs SET state='failed' WHERE id=?").run(row.run_id);this.store.event(row.run_id,'RunSettled',{state:'failed',error:failure});}
   });
   const control=this.controls.get(row.run_id);if(failure&&control)control.interruptionFailure=failure;
   this.adapter.releaseTranscript?.(row.session_id);this.fault('after-result');
@@ -270,7 +272,7 @@ export class Controller {
   const state=control.interruptionFailure||result.error?.includes('REPLAY_DIVERGED')?'failed':control.stop&&!unreconciled?'stopped':control.pause&&!unreconciled?'paused':result.state==='succeeded'?'succeeded':'failed';
   // Success freezes delivery before settlement; use result finalization as its report endpoint.
   if(state==='succeeded')await this.prepareDelivery(id,result.value??null,'succeeded',this.store.retentionClock());
-  this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run(state,id);this.store.event(id,'RunSettled',{state,error:result.error??null});});
+  if(!control.interruptionFailure)this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run(state,id);this.store.event(id,'RunSettled',{state,error:result.error??null});});
   scheduleRunDigest(this.store,id);
   return {...result,state:state==='paused'||state==='stopped'?'failed':state as RunResult['state']};
  }

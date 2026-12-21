@@ -78,22 +78,42 @@ test('an existing compacted relay resumes its held turn with the recorded parent
  f.context=()=>{throw Error('HOST_CONTEXT_FAILED');};await expect(runs.prepare('run')).rejects.toThrow('HOST_CONTEXT_FAILED');
 }));
 
-for(const scenario of ['reported','no-later-idle','incomplete','mismatch','missing'] as const)test('relay outbox uses positive compacted delivery evidence: '+scenario,()=>fixture(async(s,f,{lead},runs)=>{
+for(const scenario of ['reported','no-later-idle','incomplete','mismatch','missing','legacy-null'] as const)test('relay outbox uses positive compacted delivery evidence: '+scenario,()=>fixture(async(s,f,{lead},runs)=>{
  run(s,lead);const relay=await prepare(runs);
  const interrupted=new Controller(s,{async create(){throw Error('unexpected create');},async reconcile(){return {status:'unknown'};}},point=>{if(point==='before-notify')throw Error('fixture stopped before send');});
  const id=await interrupted.prepareDelivery('run',{result:'delivered'});const delivery=runs.delivery('run');
  await expect(interrupted.deliver('run',delivery)).rejects.toThrow('fixture stopped before send');
- s.transaction(()=>s.db.query('UPDATE run_sessions SET delivery_id=? WHERE run_id=?').run(id,'run'));
+ s.transaction(()=>s.db.query('UPDATE run_sessions SET delivery_id=? WHERE run_id=?').run(scenario==='legacy-null'?null:id,'run'));
  const text=deliveryText(s,id)!,answer={type:'assistant',id:'answer',time:{created:4,...(scenario==='incomplete'?{}:{completed:5})},content:[{type:'text',text:scenario==='mismatch'?text+' changed':text}]};
  const idle={type:'idle',id:'idle',time:{created:scenario==='no-later-idle'?3:6}};
- f.context=()=>[cut,...(scenario==='no-later-idle'?[idle,answer]:scenario==='missing'?[idle]:[answer,idle])];
+ f.context=()=>[cut,...(scenario==='no-later-idle'?[idle,answer]:scenario==='missing'||scenario==='legacy-null'?[idle]:[answer,idle])];
  const accepted=scenario==='reported'||scenario==='no-later-idle';
  expect(await delivery.inspect(id)).toBe(accepted?'accepted':'unknown');
- expect(await runs.answer(relay)).toBe(scenario==='reported'?'This workflow already reported its result.':accepted?text:'This workflow’s result delivery could not be verified.');
+ expect(await runs.answer(relay)).toBe(scenario==='legacy-null'?undefined:scenario==='reported'?'This workflow already reported its result.':accepted?text:'This workflow’s result delivery could not be verified.');
  const resumed=new Controller(s,interrupted.adapter);
  if(accepted)await resumed.deliver('run',delivery);else await expect(resumed.deliver('run',delivery)).rejects.toThrow('DELIVERY_UNKNOWN');
  expect(s.db.query('SELECT state FROM completion_deliveries WHERE id=?').get(id)).toEqual({state:accepted?'accepted':'sending'});
  expect(f.prompts).toHaveLength(0);expect(f.legacySends).toBe(0);
+}));
+
+test('a compacted relay sends once after restarting from before-notify',()=>fixture(async(s,f,{lead},runs)=>{
+ run(s,lead);const relay=await prepare(runs);
+ const interrupted=new Controller(s,{async create(){throw Error('unexpected create');},async reconcile(){return {status:'unknown'};}},point=>{if(point==='before-notify')throw Error('fixture stopped before send');});
+ const id=await interrupted.prepareDelivery('run',{result:'delivered'}),text=deliveryText(s,id)!;
+ s.transaction(()=>s.db.query("UPDATE runs SET state='succeeded' WHERE id='run'").run());f.active=false;
+ f.context=()=>[cut];
+ await expect(interrupted.deliver('run',runs.delivery('run'))).rejects.toThrow('fixture stopped before send');
+ expect(f.prompts).toHaveLength(0);expect(await runs.answer(relay)).toBeUndefined();
+ f.onPrompt=async({id,sessionID,text:prompt})=>{
+  const user={type:'user',id,text:prompt};f.context=()=>[cut,user];
+  expect(await runs.answer(sessionID)).toBe(text);
+  f.context=()=>[cut,user,{type:'assistant',id:'answer',time:{completed:5},content:[{type:'text',text}]},{type:'idle',id:'idle'}];
+ };
+ const resumed=new Controller(s,interrupted.adapter),delivery=runs.delivery('run');
+ await resumed.deliver('run',delivery);
+ expect(s.db.query('SELECT state FROM completion_deliveries WHERE id=?').get(id)).toEqual({state:'accepted'});
+ await resumed.deliver('run',delivery);
+ expect(f.prompts).toHaveLength(1);expect(f.legacySends).toBe(0);
 }));
 
 test('a compacted relay sends its first result but does not repeat it after the answer and idle are cut away',()=>fixture(async(s,f,{lead},runs)=>{

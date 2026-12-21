@@ -80,7 +80,7 @@ export class RunSessions implements RelayOwner {
  private async session(runId:string){
   const ctx=this.deps.host(runId);
   let row=this.row(runId);
-  if(!row){this.store.transaction(()=>this.store.db.query("INSERT OR IGNORE INTO run_sessions VALUES(?,?,'relay',NULL)").run(runId,'ses_'+randomUUID()));row=this.row(runId)!;}
+  if(!row){this.store.transaction(()=>this.store.db.query("INSERT OR IGNORE INTO run_sessions VALUES(?,?,'relay','')").run(runId,'ses_'+randomUUID()));row=this.row(runId)!;}
   if(row.mode!=='relay')throw Error('RUN_SESSION_LEGACY');
   if(await this.live(ctx.session.get({sessionID:row.session_id}).then(()=>true,()=>false))){await this.placement(runId,row.session_id);return row.session_id;}
   const origin=String(this.store.head(runId).origin),lead=await this.live(ctx.session.get({sessionID:origin}));
@@ -167,7 +167,10 @@ export class RunSessions implements RelayOwner {
  delivery(runId:string):Delivery{
   const legacy=()=>this.deps.legacy(runId);
   return {
-   inspect:async id=>{if(this.mode(runId)==='legacy')return legacy().inspect(id);try{const row=this.row(runId),text=deliveryText(this.store,id);if(!row||text===undefined)return 'unknown';if(!await this.deps.host(runId).session.get({sessionID:row.session_id}).then(()=>true,()=>false))return 'absent';return (await this.deliveryEvidence(runId,row.session_id,text)).status;}catch{return 'unknown';}},
+   inspect:async id=>{if(this.mode(runId)==='legacy')return legacy().inspect(id);try{const row=this.row(runId),text=deliveryText(this.store,id);if(!row||text===undefined)return 'unknown';
+    // Only a new row's empty ID proves dispatch never began; old NULL rows still need transcript evidence.
+    if(row.delivery_id==='')return 'absent';
+    if(!await this.deps.host(runId).session.get({sessionID:row.session_id}).then(()=>true,()=>false))return 'absent';return (await this.deliveryEvidence(runId,row.session_id,text)).status;}catch{return 'unknown';}},
    send:async(id,value)=>{
     if(this.mode(runId)==='legacy')return legacy().send(id,value);
     const text=deliveryText(this.store,id);if(text===undefined)throw Error('DELIVERY_TEXT_REQUIRED');
