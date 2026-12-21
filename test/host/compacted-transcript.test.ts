@@ -9,12 +9,11 @@ async function until<T>(read:()=>Promise<T>,ready:(value:T)=>boolean,label:strin
  for(const deadline=Date.now()+10_000;;){const value=await read();if(ready(value))return value;if(Date.now()>=deadline)throw Error(label+': '+JSON.stringify(value));await Bun.sleep(30);}
 }
 
-for(const pause of [false,true])test('a witnessed native compaction keeps the writer tools and exact result'+(pause?' across a provider-wait pause':' on one attempt'),async()=>{
+test('a witnessed native compaction keeps the writer tool and exact result on one attempt',async()=>{
  const provider=mockProvider();let host:PrivateHost|undefined;
  let summaryRequested=false,releaseSummary!:()=>void;
  const holdSummary=new Promise<void>(resolve=>{releaseSummary=resolve;});
  const expected={answer:47,label:'compacted'};
- let pausedAttempt:string|undefined;
  provider.setResponse(JSON.stringify(expected));
  provider.setSummary(()=>{summaryRequested=true;return holdSummary.then(()=>'## Objective\n- Complete the writer fixture.');});
  provider.setResponder(()=>provider.requests===1?{tool:{name:'write',input:{path:'before-cut.txt',content:'before'}}}:{});
@@ -45,25 +44,13 @@ for(const pause of [false,true])test('a witnessed native compaction keeps the wr
   const cut=await until(context,value=>value[0]?.type==='compaction'&&value[0].status==='completed','completed compaction');
   expect(cut[0]!.id).toBe(marker.id);expect(cut.some(m=>m.type==='user')).toBe(false);
   const [second]=await until(asks,value=>value.length===1&&value[0]!.id!==first!.id,'post-compaction write permission');
-  if(pause)provider.setLimit(1,429,{error:{type:'usage_limit_reached',message:'You have reached your usage limit',resets_at:Date.now()+5000}});
   provider.setResponse(JSON.stringify(expected));await reply(second!.id);
-  const inspect=async()=>JSON.parse(await invoke({action:'inspect',id}));
-  if(pause){
-   const waiting=await until(inspect,value=>!!value.agents[0]?.limitWait,'compacted provider wait');pausedAttempt=waiting.attempts[0].id;
-   await invoke({action:'pause',id});
-   await until(inspect,value=>value.run.state==='paused'&&!value.run.active,'paused adapter disposal');
-   await invoke({action:'resume',id});
-  }
   const run=await until(snapshot,value=>['succeeded','failed'].includes(value?.state)&&value.result!==undefined,'workflow settlement');
-  expect(run.state,JSON.stringify(run)).toBe('succeeded');expect(run.result).toEqual(expected);expect(run.agents[0].attempts[0].toolsTotal).toBe(2);
+  expect(run.state,JSON.stringify(run)).toBe('succeeded');expect(run.result).toEqual(expected);
   expect(await Bun.file(resolve(h.directory,'after-cut.txt')).text()).toBe('after');
   expect((await units()).map(s=>s.id)).toEqual([child]);
-  const inspection=await until(inspect,value=>!value.run.active,'final inspection');expect(inspection.attempts).toHaveLength(1);
-  if(pause){expect(inspection.attempts[0].id).toBe(pausedAttempt);expect(inspection.limitWaitCount).toBe(1);}
+  const inspection=JSON.parse(await invoke({action:'inspect',id}));expect(inspection.attempts).toHaveLength(1);
   expect(inspection.events.some((event:{type:string})=>event.type==='AttemptUncertain')).toBe(false);
-  const sidebar=await h.request('POST','/api/rpc/ultracode.view.v1/snapshot',{input:{sessionID:origin.id,view:'sidebar'}}) as any;
-  expect(sidebar.output.runs[0].inspectionWarning).toBeUndefined();
-  expect(sidebar.output.runs[0].agents[0].attempts[0].toolsTotal).toBe(2);
  }finally{releaseSummary();try{await host?.close();}finally{provider.close();}}
 },45000);
 

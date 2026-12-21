@@ -4,7 +4,7 @@ Authorized workflows reconstruct automatically after restart, replaying complete
 
 ## Compacted agent history
 
-Ultracode can verify a compacted transcript when it observed that exact compaction marker while it was still running. If the marker was missed, or OpenCode or the plugin restarted and lost the in-memory observation, the attempt reports `NATIVE_INPUT_HISTORY_UNAVAILABLE` with `outcomeCertainty: unknown`. Ultracode cannot verify which inputs the agent received, so it refuses further tools before they run and does not accept the result or rerun the attempt automatically. Check for effects already applied before retrying the workflow in place, which reruns this agent.
+Ultracode can verify a compacted transcript when it observed that exact compaction marker while it was still running. If the marker was missed or the adapter holding the in-memory observation was replaced, the attempt reports `NATIVE_INPUT_HISTORY_UNAVAILABLE` with `outcomeCertainty: unknown`. Ultracode cannot verify which inputs the agent received, so it refuses further tools before they run and does not accept the result or rerun the attempt automatically. Check for effects already applied before retrying the workflow in place, which reruns this agent.
 
 ## Interrupted native tools
 
@@ -20,7 +20,7 @@ This is not an exactly-once guarantee for external actions: a tool may have appl
 
 Set `resumeInterruptedTools: false` to retain conservative unresolved-tool handling instead of same-session tool recovery. This option does not disable ordinary restart reconstruction.
 
-Completion results that were not confirmed before a restart are re-sent in the background after the plugin loads. Before that, the same background task records roadmap outcomes of runs that settled while no service ran, so a resent result carries any roadmap rejection notice. Plugin setup never waits for them: OpenCode 2.4 holds session prompts until the location finishes loading, and a resend that blocked setup also kept the host from shutting down. Shutdown abandons an unfinished resend, and the next start retries it.
+After the plugin loads, unconfirmed completion results are checked in the background and retried only when delivery is known to be absent. If compaction hid a relay’s delivery evidence, delivery stays unknown and the full result is not sent again. Before that, the same background task records roadmap outcomes of runs that settled while no service ran, so a resent result carries any roadmap rejection notice. Plugin setup never waits for them: OpenCode 2.4 holds session prompts until the location finishes loading, and a resend that blocked setup also kept the host from shutting down. Shutdown abandons an unfinished resend, and the next start retries it.
 
 Workspace changes are retained automatically. Inspect recovery metadata for possibly applied effects before editing. Shared workspaces remain concurrent across runs; use disjoint paths or explicit worktree isolation.
 

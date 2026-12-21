@@ -164,14 +164,23 @@ test('transcript fast path returns the native array from a single read; compacti
  transcripts.track('child');expect(await read()).toBe(native);expect(reads).toBe(1);
  native=[completeCut,answer];expect(await read()).toEqual([...prefix,...native]);
  native=[completeCut,user()];await expect(read()).rejects.toThrow(lostHistory);
+ native=[...prefix,answer];await expect(read()).rejects.toThrow(lostHistory);
 });
 
-test('released transcript cannot be restored by an in-flight or queued read',async()=>{
+test('a witnessed cut disappearing cannot turn a reverted transcript into verified history',async()=>{
+ const transcripts=new Transcripts();let native:unknown[]=[user(),runningCut];
+ const ctx={session:{context:async()=>native}} as never;
+ transcripts.track('child');await transcripts.read(ctx,'child');
+ native=[completeCut,answer];await transcripts.read(ctx,'child');
+ native=[user(),answer];await expect(transcripts.read(ctx,'child')).rejects.toThrow(lostHistory);
+});
+
+for(const release of ['forget','clear'] as const)test('transcript '+release+' cannot be undone by an in-flight or queued read',async()=>{
  const transcripts=new Transcripts();let finish!:(messages:unknown[])=>void,reads=0;
  const ctx={session:{context:async()=>++reads===1?new Promise(resolve=>{finish=resolve;}):[completeCut,answer]}} as never;
  transcripts.track('child');const first=transcripts.read(ctx,'child'),second=transcripts.read(ctx,'child');
  const rejected=second.catch(error=>error);
- transcripts.forget('child');transcripts.track('child');finish([user(),runningCut]);
+ transcripts[release]('child');transcripts.track('child');finish([user(),runningCut]);
  const fresh:unknown[]=await first;expect(fresh).toEqual([user(),runningCut]);expect(String(await rejected)).toContain(lostHistory);
  await expect(transcripts.read(ctx,'child')).rejects.toThrow(lostHistory);
 });

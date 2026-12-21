@@ -49,7 +49,7 @@ export class Controller {
  private assertAwake(id:string){if(this.suspended.has(id))throw Error('SERVICE_SUSPENDED');}
  private assertProgress(id:string){const roadmaps=new RoadmapStore(this.store,true),binding=roadmaps.binding(id);if(binding)assertProgression(roadmaps.get(binding.roadmapId),binding);}
  private restartables=new Map<string,{attempt:RestartableAttempt;signal:AbortSignal;row:CallRow;release?:()=>void}>();
- constructor(readonly store:Store,readonly adapter:DurableAdapter,readonly fault:Fault=()=>{},private terminalCheckpoint?:(prepared:Prepared)=>Promise<(()=>void)|void>){let admission=admissions.get(store);if(!admission){admission=new Admission(store);admissions.set(store,admission);}this.admission=admission;if(!activeRuns.has(store))activeRuns.set(store,new Set());}
+ constructor(readonly store:Store,readonly adapter:DurableAdapter,readonly fault:Fault=()=>{}){let admission=admissions.get(store);if(!admission){admission=new Admission(store);admissions.set(store,admission);}this.admission=admission;if(!activeRuns.has(store))activeRuns.set(store,new Set());}
  async propose(input:Omit<Snapshot,'project'|'workspace'|'apiVersion'|'limits'>&{workspace:string;limits?:Partial<Snapshot['limits']>},parent:string|null=null):Promise<string>{
   validateSource(input.source);canonical(input.args);const workspace=await realpath(input.workspace);
    if(stripMeta(input.source)!==input.source){const {lintWorkflow}=await import('../library/lint');const lint=lintWorkflow(input.source,undefined,loadWorkflows(this.store,object(input.policy)));if(!lint.ok)throw Error('WORKFLOW_LINT: '+JSON.stringify(lint.diagnostics));}
@@ -95,21 +95,16 @@ export class Controller {
   const stalls=this.store.db.query("SELECT payload FROM run_events WHERE run_id=? AND type='AgentStalled' AND json_extract(payload,'$.ordinal')=?").all(row.run_id,row.ordinal) as {payload:string}[];
   for(const event of stalls){const previous=JSON.parse(event.payload);if(previous.attemptId===row.attempt_id||!previous.usage)continue;const usage={...value.usage};for(const key of ['inputTokens','outputTokens','cost'] as const)if(previous.usage[key]!==undefined)usage[key]=(usage[key]??0)+previous.usage[key];value={...value,usage};}
   this.fault('before-result');const ref=await this.store.artifact(row.run_id,value);this.fault('after-result-artifact');
-  // Capture terminal writer contents and publish with settlement.
-  const checkpoint=await this.terminalCheckpoint?.(this.prepared(row));
   const failure=interruptionUnconfirmed?'INTERRUPTION_UNCONFIRMED: '+NATIVE_INPUT_HISTORY_UNAVAILABLE+'; old session may still affect the shared workspace':undefined;
   this.store.transaction(()=>{
    this.assertAwake(row.run_id);
    const current=this.current(row.run_id,row.ordinal,row.attempt_id,row.owner_epoch);
    if(current.blob){if(current.blob!==ref.hash)throw Error('CONTRADICTORY_RESULT');return;}
-   checkpoint?.();
    this.store.reference(row.run_id,ref);this.store.db.query('UPDATE host_calls SET state=?,blob=?,bytes=? WHERE run_id=? AND ordinal=?').run('settled',ref.hash,ref.bytes,row.run_id,row.ordinal);
    this.store.db.query('UPDATE attempts SET state=? WHERE id=?').run('settled',row.attempt_id);
    this.store.db.query('INSERT OR REPLACE INTO attempt_results VALUES(?,?,?,?)').run(row.attempt_id,row.run_id,ref.hash,ref.bytes);
    this.store.event(row.run_id,'AttemptSettled',{ordinal:row.ordinal,attemptId:row.attempt_id,...ref});
    recordVerification(this.store,row.run_id,value,'agent-'+row.ordinal);
-   // An unreleased blob alone would be replayed as an ordinary result after a crash.
-   if(failure){this.store.db.query("UPDATE runs SET state='failed' WHERE id=?").run(row.run_id);this.store.event(row.run_id,'RunSettled',{state:'failed',error:failure});}
   });
   const control=this.controls.get(row.run_id);if(failure&&control)control.interruptionFailure=failure;
   this.adapter.releaseTranscript?.(row.session_id);this.fault('after-result');
@@ -275,7 +270,7 @@ export class Controller {
   const state=control.interruptionFailure||result.error?.includes('REPLAY_DIVERGED')?'failed':control.stop&&!unreconciled?'stopped':control.pause&&!unreconciled?'paused':result.state==='succeeded'?'succeeded':'failed';
   // Success freezes delivery before settlement; use result finalization as its report endpoint.
   if(state==='succeeded')await this.prepareDelivery(id,result.value??null,'succeeded',this.store.retentionClock());
-  if(!control.interruptionFailure)this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run(state,id);this.store.event(id,'RunSettled',{state,error:result.error??null});});
+  this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run(state,id);this.store.event(id,'RunSettled',{state,error:result.error??null});});
   scheduleRunDigest(this.store,id);
   return {...result,state:state==='paused'||state==='stopped'?'failed':state as RunResult['state']};
  }

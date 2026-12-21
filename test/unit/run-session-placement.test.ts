@@ -9,7 +9,8 @@ import {deliveryText} from '../../src/storage/digests';
 
 // Regression: runs in another worktree created their agents without a parent. The run session now moves into
 // the run workspace before any agent exists; layouts already recorded for a run never change.
-type Fake={sessions:Map<string,{id:string;parentID?:string;location:{directory:string}}>;moves:number;move?:boolean;failMove?:boolean;failGet?:string;options:Record<string,unknown>;context:()=>unknown[];prompts:{sessionID:string;text:string}[];legacySends:number};
+type Prompt={id:string;sessionID:string;text:string};
+type Fake={sessions:Map<string,{id:string;parentID?:string;location:{directory:string}}>;moves:number;move?:boolean;failMove?:boolean;failGet?:string;options:Record<string,unknown>;context:()=>unknown[];prompts:Prompt[];onPrompt?:(prompt:Prompt)=>Promise<void>;legacySends:number;active?:boolean};
 async function fixture(fn:(s:Store,f:Fake,dirs:{lead:string;track:string},runs:RunSessions)=>Promise<void>,fake:Partial<Fake>={}){
  const root=await mkdtemp(join(tmpdir(),'uc-placement-')),s=await Store.open(root,join(root,'data'));s.acquire();
  const lead=join(root,'lead'),track=join(root,'track');await mkdir(lead);await mkdir(track);
@@ -17,11 +18,11 @@ async function fixture(fn:(s:Store,f:Fake,dirs:{lead:string;track:string},runs:R
  const session:any={
   get:async({sessionID}:{sessionID:string})=>{if(f.failGet===sessionID)throw Error('HOST_READ_FAILED');const v=f.sessions.get(sessionID);if(!v)throw Error('NotFound');return structuredClone(v);},
   create:async(input:any)=>{f.sessions.set(input.id,{id:input.id,parentID:input.parentID,location:{directory:f.sessions.get(input.parentID)?.location.directory??input.location.directory}});return f.sessions.get(input.id);},
-  prompt:async(input:{sessionID:string;text:string})=>{f.prompts.push(input);return {};},context:async()=>f.context(),
+  prompt:async(input:Prompt)=>{f.prompts.push(input);await f.onPrompt?.(input);return {};},context:async()=>f.context(),
  };
  if(f.move)session.move=async({sessionID,directory}:{sessionID:string;directory:string})=>{f.moves++;if(f.failMove)throw Error('MOVE_REJECTED');const v=f.sessions.get(sessionID)!;setTimeout(()=>{v.location={directory};},20);};
  const ctx:any={session,model:{list:async()=>[{providerID:RELAY_PROVIDER,id:RELAY_MODEL}]},location:{directory:lead},get options(){return f.options;}};
- const runs=new RunSessions(s,{host:()=>ctx,title:()=>'Track',active:()=>true,stop:()=>{},legacy:()=>({inspect:async()=>'unknown',send:async()=>{f.legacySends++;}})});
+ const runs=new RunSessions(s,{host:()=>ctx,title:()=>'Track',active:()=>f.active??true,stop:()=>{},legacy:()=>({inspect:async()=>'unknown',send:async()=>{f.legacySends++;}})});
  try{await fn(s,f,{lead,track},runs);}finally{runs.detach();s.release();s.close();await rm(root,{recursive:true,force:true});}
 }
 const run=(s:Store,workspace:string)=>s.transaction(()=>s.db.query('INSERT INTO runs(id,identity,snapshot,state) VALUES(?,?,?,?)').run('run','h',JSON.stringify({origin:'lead',workspace}),'running'));
@@ -69,7 +70,7 @@ test('a placed run session that was recreated is moved back before its agents co
  f.failMove=true;f.sessions.delete(id);await expect(prepare(runs)).rejects.toThrow('MOVE_REJECTED');
 }));
 
-const cutting={id:'cut',type:'compaction',status:'running',reason:'auto',time:{created:2}},cut={...cutting,status:'completed'};
+const cut={id:'cut',type:'compaction',status:'completed',reason:'auto',time:{created:2}};
 test('an existing compacted relay resumes its held turn with the recorded parent',()=>fixture(async(s,f,{lead},runs)=>{
  run(s,lead);const relay=await prepare(runs);s.transaction(()=>s.db.query("INSERT INTO host_calls VALUES('run',1,'h','{}','a','unit','i','settled',NULL,NULL,NULL,1)").run());
  f.context=()=>[cut];expect(await runs.prepare('run')).toBe(relay);
@@ -88,18 +89,30 @@ for(const scenario of ['reported','no-later-idle','incomplete','mismatch','missi
  f.context=()=>[cut,...(scenario==='no-later-idle'?[idle,answer]:scenario==='missing'?[idle]:[answer,idle])];
  const accepted=scenario==='reported'||scenario==='no-later-idle';
  expect(await delivery.inspect(id)).toBe(accepted?'accepted':'unknown');
- expect(await runs.answer(relay)).toBe(scenario==='reported'?'This workflow already reported its result.':text);
+ expect(await runs.answer(relay)).toBe(scenario==='reported'?'This workflow already reported its result.':accepted?text:'This workflow’s result delivery could not be verified.');
  const resumed=new Controller(s,interrupted.adapter);
  if(accepted)await resumed.deliver('run',delivery);else await expect(resumed.deliver('run',delivery)).rejects.toThrow('DELIVERY_UNKNOWN');
  expect(s.db.query('SELECT state FROM completion_deliveries WHERE id=?').get(id)).toEqual({state:accepted?'accepted':'sending'});
  expect(f.prompts).toHaveLength(0);expect(f.legacySends).toBe(0);
 }));
 
-test('switching to legacy forgets the tracked relay observation',()=>fixture(async(s,f,{lead},runs)=>{
- run(s,lead);const id=await prepare(runs),prefix={type:'user',id:'hold',text:'hold',time:{created:1}};
- f.context=()=>[prefix,cutting];await runs.prepare('run');
- const internal=runs as any,ctx=internal.deps.host('run');f.context=()=>[cut];
- expect(await internal.transcripts.read(ctx,id)).toEqual([prefix,cut]);
- internal.setLegacy('run');expect(runs.mode('run')).toBe('legacy');
- await expect(internal.transcripts.read(ctx,id)).rejects.toThrow('NATIVE_INPUT_HISTORY_UNAVAILABLE');
+test('a compacted relay sends its first result but does not repeat it after the answer and idle are cut away',()=>fixture(async(s,f,{lead},runs)=>{
+ run(s,lead);const relay=await prepare(runs);
+ const controller=new Controller(s,{async create(){throw Error('unexpected create');},async reconcile(){return {status:'unknown'};}});
+ const id=await controller.prepareDelivery('run',{result:'delivered'}),text=deliveryText(s,id)!,delivery=runs.delivery('run');
+ s.transaction(()=>s.db.query("UPDATE runs SET state='succeeded' WHERE id='run'").run());f.active=false;
+ f.context=()=>[cut];expect(await runs.answer(relay)).toBeUndefined();
+ f.onPrompt=async({id,sessionID,text:prompt})=>{
+  f.context=()=>[cut,{type:'user',id:'unrelated-wake',text:prompt}];
+  expect(await runs.answer(sessionID)).toBe('This workflow’s result delivery could not be verified.');
+  const user={type:'user',id,text:prompt};f.context=()=>[cut,user];
+  expect(await runs.answer(sessionID)).toBe(text);
+  f.context=()=>[cut,user,{type:'assistant',id:'answer',time:{completed:5},content:[{type:'text',text}]},{type:'idle',id:'idle'}];
+ };
+ await controller.deliver('run',delivery);
+ expect(await runs.answer(relay)).toBe('This workflow already reported its result.');
+ f.context=()=>[{...cut,id:'later-cut'},{type:'user',id:'wake',text:'Continue reporting this Ultracode workflow.'}];
+ expect(await delivery.inspect(id)).toBe('unknown');
+ expect(await runs.answer(relay)).toBe('This workflow’s result delivery could not be verified.');
+ expect(f.prompts).toHaveLength(1);expect(f.legacySends).toBe(0);
 }));
