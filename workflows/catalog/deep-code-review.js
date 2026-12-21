@@ -160,8 +160,13 @@ const scope = await agent(
   { label: 'scope', effort: 'low', schema: SCOPE_SCHEMA },
 )
 
+const dimensions = args?.dimensions
+const unsupported = Array.isArray(dimensions) ? dimensions.filter(key => !ALL_DIMENSIONS.some(d => d.key === key)) : []
+const dimensionGap = unsupported.length ? `Unsupported review dimensions: ${unsupported.join(', ')}.` : ''
 if (!scope || scope.files.length === 0) {
-  return { target, confirmed: [], rejected: [], unresolved: [], reviewIncomplete: !scope, report: scope ? 'Nothing to review: no diff found for the given target.' : 'Review incomplete: scope unavailable.' }
+  const report = scope ? 'Nothing to review: no diff found for the given target.' : 'Review incomplete: scope unavailable.'
+  return { target, confirmed: [], rejected: [], unresolved: [], reviewIncomplete: !scope || !!dimensionGap,
+    report: [report, dimensionGap].filter(Boolean).join(' ') }
 }
 log(`Reviewing ${scope.files.length} files: ${scope.summary}`)
 
@@ -174,12 +179,10 @@ log(`Reviewing ${scope.files.length} files: ${scope.summary}`)
 
 phase('Review')
 
-const wanted = (args && args.dimensions)
-  ? ALL_DIMENSIONS.filter(d => args.dimensions.includes(d.key))
-  : ALL_DIMENSIONS
+const wanted = dimensions ? ALL_DIMENSIONS.filter(d => dimensions.includes(d.key)) : ALL_DIMENSIONS
 if (!wanted.length) {
   return { target, confirmed: [], rejected: [], unresolved: [], reviewIncomplete: true,
-    report: 'Review incomplete: no review dimensions selected.' }
+    report: dimensionGap || 'Review incomplete: no review dimensions selected.' }
 }
 
 const reviews = await parallel(wanted.map(dim => () =>
@@ -214,10 +217,11 @@ for (const review of reviews.filter(Boolean)) {
 const deduped = [...byKey.values()]
 log(`${reviews.filter(Boolean).flatMap(r => r.findings).length} raw findings -> ${deduped.length} after dedupe`)
 
-const reviewIncomplete = reviews.some(r => !r)
+const coverageGap = [dimensionGap, reviews.some(r => !r) ? 'Some dimensions did not return.' : ''].filter(Boolean).join(' ')
+const reviewIncomplete = !!coverageGap
 if (deduped.length === 0) {
   return { target, confirmed: [], rejected: [], unresolved: [], reviewIncomplete,
-    report: reviewIncomplete ? 'Review incomplete: some dimensions did not return.' : `Reviewed ${scope.files.length} files across ${wanted.length} dimensions. No findings.` }
+    report: reviewIncomplete ? `Review incomplete: ${coverageGap}` : `Reviewed ${scope.files.length} files across ${wanted.length} dimensions. No findings.` }
 }
 
 // ---------------------------------------------------------------------------
@@ -269,7 +273,7 @@ log(`${survivors.length} findings confirmed, ${rejected.length} refuted, ${unres
 
 phase('Synthesize')
 
-const incomplete = [reviewIncomplete ? 'Some dimensions did not return.' : '', unresolved.length ? `${unresolved.length} finding(s) remain unresolved.` : ''].filter(Boolean).join(' ')
+const incomplete = [coverageGap, unresolved.length ? `${unresolved.length} finding(s) remain unresolved.` : ''].filter(Boolean).join(' ')
 const report = survivors.length === 0
   ? `${rejected.length} candidate finding(s) refuted; none confirmed.`
   : await agent(

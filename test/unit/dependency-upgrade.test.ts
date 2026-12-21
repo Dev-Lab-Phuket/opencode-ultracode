@@ -62,6 +62,23 @@ test('the final allowed repair is verified and its remaining failures are report
  expect(labels).toEqual(['verify:r1','fix:r1:0','verify:r2']);
 });
 
+for(const passed of [true,false])test(`an empty final summary reports that verification ${passed?'passed':'failed'}`,async()=>{
+ const final=passed?{...green,summary:''}:failed('');
+ const {value,labels}=await runUpgrade(1,[failed('Failure before repair'),final]);
+ expect(value).toMatchObject({status:passed?'upgraded':'unstable',verification:passed?'Verification passed.':'Verification failed.'});
+ expect(labels).toEqual(['verify:r1','fix:r1:0','verify:r2']);
+});
+
+test('commands omitted by later failing verifications stay outstanding as not rechecked',async()=>{
+ const latestBuild=check(` ${build.command} `,2);
+ const second=failed('Build still fails','b'.repeat(40),[check(build.command,3)]);
+ const final=failed('Build still fails','c'.repeat(40),[latestBuild]);
+ const {value,labels}=await runUpgrade(2,[failed('Build and tests fail'),second,final]);
+ expect(value).toMatchObject({status:'unstable',stopReason:'repair_round_limit',failedChecks:[latestBuild,{...tests,rechecked:false}]});
+ expect(value.failedCheckHistory).toEqual([build,...second.failedChecks]);
+ expect(labels).toEqual(['verify:r1','fix:r1:0','verify:r2','fix:r2:0','verify:r3']);
+});
+
 test('unavailable final verification retains the last receipts explicitly marked as not rechecked',async()=>{
  const first=failed('Failure before repair');
  for(const exhausted of [false,true]){

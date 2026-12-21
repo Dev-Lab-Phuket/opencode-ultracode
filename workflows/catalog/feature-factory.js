@@ -141,20 +141,23 @@ const authorized = [...criteria(plan), ...(plan.checks || []), plan.smallestPath
   ...(plan.reuses || []), ...(plan.newModulesOrState || []), ...plan.modules.map(m => m.notes)].filter(text)
 const fixes = new Map(), unresolvedFindings = []
 const findingEvidence = f => `${f.verdict.receipt?.trim() || `${f.file}:${f.line}`} — ${f.failureScenario}`
-let incompleteReview = false
+const reviewGaps = []
 for (const entry of reviews) {
   const result = entry?.result
-  if (!result || result.reviewIncomplete || result.unresolved?.length) incompleteReview = true
-  unresolvedFindings.push(...(result?.unresolved || []))
-  for (const finding of result?.confirmed || []) {
-    const v = finding.verdict
+  if (Array.isArray(result?.unresolved)) unresolvedFindings.push(...result.unresolved)
+  const reason = !object(result) ? 'Review result is not an object.'
+    : 'error' in result ? (text(result.error) ? result.error : 'Review returned an error.')
+    : !Array.isArray(result.confirmed) ? 'Review result has no confirmed findings array.'
+    : result.reviewIncomplete === true ? (text(result.report) ? result.report : 'Review reported incomplete coverage.') : null
+  if (reason) { reviewGaps.push(reason); continue }
+  for (const finding of result.confirmed) {
+    const v = finding?.verdict
     if (!object(v) || v.refuted !== false || typeof v.reasoning !== 'string' || typeof v.inContract !== 'boolean' ||
         !['fix', 'decline', 'replan'].includes(v.recommend) || (v.requirement !== undefined && typeof v.requirement !== 'string') ||
         (v.fixPaths !== undefined && (!Array.isArray(v.fixPaths) || !v.fixPaths.every(p => typeof p === 'string'))) ||
         (v.receipt !== undefined && typeof v.receipt !== 'string') ||
         (v.adjustedSeverity !== undefined && !['critical', 'high', 'medium', 'low'].includes(v.adjustedSeverity))) {
       unresolvedFindings.push(finding)
-      incompleteReview = true
       continue
     }
     const owner = entry.rows.find(b => owns(b.module, finding.file))?.module
@@ -212,20 +215,22 @@ if (measure) {
   sizeReceipt = { baseSha, candidate: measured ? { head: measured.head, diffHash: measured.diffHash } : null,
     added: added || null, estimate: plan.estimate || null,
     delta: added && plan.estimate ? Object.fromEntries(SIZE_KEYS.map(k => [k, added[k] - plan.estimate[k]])) : null,
-    unclassifiedPaths: measured ? measured.paths.filter(p => p.kind === 'unclassified').map(p => p.path) : null,
-    binaryPaths: measured ? measured.paths.filter(p => p.kind === 'binary').map(p => p.path) : null,
+    unclassifiedPaths: added ? measured.paths.filter(p => p.kind === 'unclassified').map(p => p.path) : null,
+    binaryPaths: added ? measured.paths.filter(p => p.kind === 'binary').map(p => p.path) : null,
     persistenceOrCoordination: measured?.persistenceOrCoordination || null }
 }
 const decisionsNeeded = dedupe(decisions)
 const pending = plan.modules.filter(m => !built.some(b => b.module === m)).map(m => m.name)
 const verified = verification?.passed === true
+const incompleteReview = reviewGaps.length > 0 || unresolvedFindings.length > 0
 return {
   status: !verified || pending.length || built.some(b => b.impl?.status !== 'done') || repairs.some(r => r?.status !== 'done') ||
-    incompleteReview || unresolvedFindings.length || decisionsNeeded.some(d => d.blocks) ? 'partial' : 'complete',
+    incompleteReview || decisionsNeeded.some(d => d.blocks) ? 'partial' : 'complete',
   review: reviewMode,
   modules: built.map(({ module, impl }) => ({ name: module.name, status: impl?.status || 'error', summary: impl?.summary || null })),
   deferred: pending,
   verification: verification?.summary || 'verifier unavailable', verified,
   unresolvedFindings, reviewIncomplete: incompleteReview, decisionsNeeded,
+  ...(reviewGaps.length ? { reviewIncompleteReason: reviewGaps.join(' ') } : {}),
   ...(measure ? { sizeReceipt } : {}),
 }

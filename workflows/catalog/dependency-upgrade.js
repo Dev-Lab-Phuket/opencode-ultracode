@@ -227,7 +227,7 @@ phase('Stabilize')
 
 let rounds = 0
 let verification = null
-let lastFailure = null
+let failedChecks = [], skippedChecks = []
 const failedCheckHistory = []
 let previous = null
 let stopReason
@@ -257,12 +257,21 @@ while (true) {
      ) | git hash-object --stdin`,
     { label: `verify:r${rounds + 1}`, phase: 'Stabilize', schema: VERIFY_SCHEMA },
   ).catch(() => null)
-  if (verification?.passed) break
   if (!verification) { stopReason = 'verifier_unavailable'; break }
+  if (verification.passed) {
+    failedCheckHistory.push(...failedChecks, ...skippedChecks)
+    break
+  }
 
-  if (lastFailure) failedCheckHistory.push(...(lastFailure.failedChecks || []))
-  lastFailure = verification
   const checks = verification.failedChecks || []
+  const commands = new Set(checks.map(c => c.command.trim()))
+  const skipped = []
+  for (const check of [...failedChecks, ...skippedChecks]) {
+    if (commands.has(check.command.trim())) failedCheckHistory.push(check)
+    else skipped.push(check)
+  }
+  skippedChecks = skipped
+  failedChecks = checks
   const failureIds = [...new Set(checks.map(c => JSON.stringify([c.command.trim(), c.exitCode])))].sort()
   const receipt = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(verification.candidateHash) && failureIds.length
     ? JSON.stringify([verification.candidateHash, failureIds]) : null
@@ -289,7 +298,8 @@ while (true) {
 }
 
 const green = verification?.passed === true
-if (green && lastFailure) failedCheckHistory.push(...(lastFailure.failedChecks || []))
+const summary = verification ? verification.summary || (green ? 'Verification passed.' : 'Verification failed.')
+  : (rounds ? 'Final recheck unavailable; last failures were not rechecked.' : 'Verifier unavailable.')
 return {
   package: pkg,
   from: impact.currentVersion,
@@ -297,10 +307,11 @@ return {
   status: green ? 'upgraded' : 'unstable',
   riskNotes: plan.riskNotes,
   rounds,
-  verification: verification?.summary || (rounds ? 'Final recheck unavailable; last failures were not rechecked.' : 'Verifier unavailable.'),
+  verification: summary,
   failedCheckHistory,
-  failedChecks: green ? [] : (lastFailure?.failedChecks || []).map(check => verification ? check : { ...check, rechecked: false }),
+  failedChecks: green ? [] : [...(verification ? failedChecks : failedChecks.map(check => ({ ...check, rechecked: false }))),
+    ...skippedChecks.map(check => ({ ...check, rechecked: false }))],
   remaining: green ? [] : !verification ? ['verifier unavailable']
-    : verification.failures?.length ? verification.failures : ['No repair cluster was available.', verification.summary],
+    : verification.failures?.length ? verification.failures : ['No repair cluster was available.', summary],
   ...(stopReason ? { stopReason } : {}),
 }
