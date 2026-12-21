@@ -1,5 +1,7 @@
 import {expect,test} from 'bun:test';
 import {OpenCodeAdapter} from '../../src/host/adapter';
+import {controlAdapter} from '../../src/control/native';
+import {Transcripts} from '../../src/host/transcript';
 import {assertProgression} from '../../src/roadmap/progression';
 const user=(id='input',text='task')=>({id,type:'user',text,time:{created:1}});
 const tool=()=>({id:'assistant',type:'assistant',content:[{type:'tool',name:'execute',state:{status:'running'},time:{created:2,ran:2}}],time:{created:2}});
@@ -7,7 +9,7 @@ const idle=(outcome='succeeded')=>({id:'idle',type:'idle',outcome,time:{created:
 function fixture(messages:any[],outcome:string|undefined='succeeded'){
  const adapter=Object.create(OpenCodeAdapter.prototype) as any,session={outcome,time:{idle:10}};let permissions:any[]=[];
  const p={sessionId:'child',inputId:'input',spec:{role:'writer',prompt:'task',stallMs:1000}};
- Object.assign(adapter,{config:{assertCurrent(){},ownsSession:()=>true},bindings:new Map([['child',{prepared:p}]]),repairing:new Map(),revoked:new Set(),observations:new Map(),interruptionReasons:new Map(),bind:async()=>({model:{providerID:'local',id:'fixture'}}),verify(){},guard:async()=>{},repairs:()=>[],ctx:{session:{get:async()=>session,context:async()=>messages,interrupt:async()=>({interrupted:false})},permission:{list:async()=>permissions}}});
+ Object.assign(adapter,{config:{assertCurrent(){},ownsSession:()=>true},bindings:new Map([['child',{prepared:p}]]),repairing:new Map(),revoked:new Set(),observations:new Map(),interruptionReasons:new Map(),bind:async()=>({model:{providerID:'local',id:'fixture'}}),verify(){},guard:async()=>{},repairs:()=>[],ctx:{session:{get:async()=>session,context:async()=>structuredClone(messages),interrupt:async()=>({interrupted:false})},permission:{list:async()=>permissions}}});
  return {adapter,p,messages,session,setPermissions:(v:any[])=>{permissions=v;},async age(){await adapter.inspect(p);adapter.observations.get('child').since-=2000;return adapter.inspect(p);}};
 }
 test('correlated idle plus running marker expires as uncertainty, never success or AGENT_STALLED',async()=>{const f=fixture([user(),tool(),idle()]);expect((await f.adapter.inspect(f.p)).value).toBeUndefined();const state=await f.age();expect(state.value).toMatchObject({ok:false,error:{code:'NATIVE_TOOL_OUTCOME_UNKNOWN',outcomeCertainty:'unknown',retryable:false}});expect(state.staleTools).toBe(true);expect(state.stalled).toBe(false);expect((await f.adapter.attempt({prepared:f.p}).result).error.code).toBe('NATIVE_TOOL_OUTCOME_UNKNOWN');});
@@ -150,6 +152,91 @@ for(const outcome of ['failed','interrupted','succeeded'])test('tool authority a
 
 const refusalPart=(id:string,type:string)=>({type:'tool',id,name:'shell',state:{status:'error',error:{type,message:'Permission denied: shell'}},time:{created:14,completed:15}});
 const answer={id:'final',type:'assistant',content:[{type:'text',text:'done'}],time:{created:16,completed:17}};
+const runningCut={type:'compaction',id:'cut',reason:'auto',status:'running',summary:'',time:{created:12}};
+const completeCut={...runningCut,status:'completed',summary:'summary'};
+const lostHistory='NATIVE_INPUT_HISTORY_UNAVAILABLE';
+
+test('transcript fast path returns the native array from a single read; compaction only keeps the proven prefix',async()=>{
+ const transcripts=new Transcripts(),prefix=[user(),tool()];let reads=0;
+ let native:unknown[]=[...prefix,runningCut,{...answer,id:'old suffix'}];
+ const ctx={session:{context:async()=>{reads++;return native;}}} as never;
+ const read=():Promise<unknown[]>=>transcripts.read(ctx,'child');
+ transcripts.track('child');expect(await read()).toBe(native);expect(reads).toBe(1);
+ native=[completeCut,answer];expect(await read()).toEqual([...prefix,...native]);
+ native=[completeCut,user()];await expect(read()).rejects.toThrow(lostHistory);
+ native=[...prefix,answer];await expect(read()).rejects.toThrow(lostHistory);
+});
+
+test('a witnessed cut disappearing cannot turn a reverted transcript into verified history',async()=>{
+ const transcripts=new Transcripts();let native:unknown[]=[user(),runningCut];
+ const ctx={session:{context:async()=>native}} as never;
+ transcripts.track('child');await transcripts.read(ctx,'child');
+ native=[completeCut,answer];await transcripts.read(ctx,'child');
+ native=[user(),answer];await expect(transcripts.read(ctx,'child')).rejects.toThrow(lostHistory);
+});
+
+for(const release of ['forget','clear'] as const)test('transcript '+release+' cannot be undone by an in-flight or queued read',async()=>{
+ const transcripts=new Transcripts();let finish!:(messages:unknown[])=>void,reads=0;
+ const ctx={session:{context:async()=>++reads===1?new Promise(resolve=>{finish=resolve;}):[completeCut,answer]}} as never;
+ transcripts.track('child');const first=transcripts.read(ctx,'child'),second=transcripts.read(ctx,'child');
+ const rejected=second.catch(error=>error);
+ transcripts[release]('child');transcripts.track('child');finish([user(),runningCut]);
+ const fresh:unknown[]=await first;expect(fresh).toEqual([user(),runningCut]);expect(String(await rejected)).toContain(lostHistory);
+ await expect(transcripts.read(ctx,'child')).rejects.toThrow(lostHistory);
+});
+
+for(const first of ['tool','settlement'] as const)test('overlapping '+first+' and transcript reads keep a witnessed cut',async()=>{
+ const f=toolAuthority(null),p=f.binding.prepared;Object.assign(p.spec,{prompt:'task'});
+ f.adapter.bind=async()=>f.binding;f.adapter.observations=new Map();f.adapter.ctx.permission={list:async()=>[]};
+ f.messages.splice(1,0,runningCut);await f.adapter.inspect(p);
+ let reads=0,release!:()=>void,entered!:()=>void;const fetching=new Promise<void>(resolve=>{entered=resolve;});
+ f.adapter.ctx.session.context=async()=>{if(++reads===1){entered();await new Promise<void>(resolve=>{release=resolve;});}return [completeCut,f.active];};
+ const operations={tool:()=>f.call(),settlement:()=>f.adapter.inspect(p)};
+ const older=operations[first]();await fetching;
+ const newer=operations[first==='tool'?'settlement':'tool']();
+ await Bun.sleep(0);const concurrentReads=reads;release();
+ const [tool,settlement]=await Promise.all(first==='tool'?[older,newer]:[newer,older]);
+ expect(concurrentReads).toBe(1);expect(reads).toBe(2);expect(tool).toBe(f.binding);expect(settlement.value).toBeUndefined();
+ f.adapter.ctx.session.context=async()=>[completeCut,answer,{...idle(),time:{created:20}}];f.session.outcome='succeeded';f.session.time.idle=20;
+ expect(await f.adapter.attempt(f.binding).result).toEqual({ok:true,output:'done',usage:null});
+});
+
+test('witnessed compaction authorizes the next tool and settles the exact schema result',async()=>{
+ const f=toolAuthority(null),p=f.binding.prepared;
+ Object.assign(p.spec,{prompt:'task',outputSchema:{type:'object',required:['answer'],properties:{answer:{type:'number'}}}});
+ f.adapter.bind=async()=>f.binding;f.adapter.observations=new Map();f.adapter.ctx.permission={list:async()=>[]};
+ f.messages.splice(1,0,runningCut);expect((await f.adapter.inspect(p)).value).toBeUndefined();
+ f.messages.splice(0,2,completeCut);expect(await f.call()).toBe(f.binding);
+ f.messages.splice(1,1,{...answer,content:[{type:'text',text:'{"answer":47}'}]},{...idle(),time:{created:20}});
+ f.session.outcome='succeeded';f.session.time.idle=20;
+ expect(await f.adapter.attempt(f.binding).result).toEqual({ok:true,output:{answer:47},usage:null});
+ f.adapter.releaseTranscript('child');await expect(f.adapter.inspect(p)).rejects.toThrow(lostHistory);
+});
+
+for(const [side,bad] of [['before',user('foreign')],['after',user('repair','mismatched text')]] as const)test('settlement rejects '+bad.id+' '+side+' the compaction cut',async()=>{
+ const f=fixture([user(),runningCut]);delete (f.session as {outcome?:string}).outcome;
+ if(bad.id==='repair')f.adapter.repairs=()=>[{id:'repair',text:'repair'}];
+ if(side==='before')f.messages.splice(1,0,bad);
+ if(side==='before')await expect(f.adapter.inspect(f.p,true)).rejects.toThrow('INPUT_CORRELATION_UNKNOWN');else await f.adapter.inspect(f.p,true);
+ f.messages.splice(0,f.messages.length,completeCut,...(side==='after'?[bad]:[]),answer,idle());f.session.outcome='succeeded';
+ await expect(f.adapter.inspect(f.p)).rejects.toThrow('INPUT_CORRELATION_UNKNOWN');
+});
+
+test('cold compaction keeps its error on live and restored attempts',async()=>{
+ const f=fixture([completeCut,answer,idle()]);f.adapter.config.autoResume=true;
+ const failed=await f.adapter.attempt({prepared:f.p}).result;
+ expect(failed).toMatchObject({ok:false,error:{code:lostHistory,retryable:false,outcomeCertainty:'unknown',message:expect.stringContaining('Retrying the workflow in place reruns this agent')}});
+ expect(await controlAdapter(f.adapter.ctx,f.adapter).reconcile(f.p as never)).toEqual({status:'failed',value:failed});
+});
+
+test('cold compaction refuses the tool before its body runs',async()=>{
+ const f=toolAuthority(null);f.messages.splice(0,1,completeCut);
+ let bodyCalls=0;const entry={id:'write'},nativeTool={execute:async()=>{bodyCalls++;}};
+ const none=async()=>({dispose:async()=>{}});f.adapter.registrations=[];f.adapter.ctx.session.hook=none;
+ Object.assign(f.adapter.ctx,{permission:{hook:none},tool:{hook:none,transform:async(fn:any)=>{fn({list:()=>[entry],update:(_id:string,wrap:any)=>wrap(nativeTool)});return none();}}});
+ await f.adapter.hooks();await expect((nativeTool.execute as any)({}, {sessionID:'child',messageID:f.active.id,id:'call'})).rejects.toThrow(lostHistory);
+ expect(bodyCalls).toBe(0);
+});
 for(const scenario of ['all refused','mixed','no tools','option off','untyped'] as const)test('final turn: '+scenario,async()=>{
  const refused=refusalPart('call','permission.rejected');
  const parts=scenario==='no tools'?[]:scenario==='mixed'?[refused,{...refused,id:'ran',state:{status:'completed'}}]:[scenario==='untyped'?refusalPart('call','tool.execution'):refused];

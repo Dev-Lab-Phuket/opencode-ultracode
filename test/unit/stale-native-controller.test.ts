@@ -12,6 +12,20 @@ for(const scenario of ['tools-unconfirmed','tools-confirmed'] as const)test('unc
  const adapter:DurableAdapter={async create(){creates++;return {result:Promise.resolve(value),async interrupt(){return 'unknown';}};},async reconcile(){reconciles++;return {status:'rerun-read-only',reason:'must not retry uncertain effects'};},async interruptPrepared(){return scenario==='tools-confirmed'?'confirmed':'unknown';}};
  try{const controller=new Controller(store,adapter),id=await controller.propose({source:'return await agent("task");',args:null,workspace:root,origin:'origin',policy:{},models:{},baseline:null});controller.approve(id,store.get(id).identity);const result=await controller.execute(id,store.get(id).identity,null);expect(result.state).toBe('failed');expect(JSON.stringify(result)).toContain(scenario==='tools-confirmed'?'NATIVE_TOOL_OUTCOME_UNKNOWN':'INTERRUPTION_UNCONFIRMED');expect(creates).toBe(1);expect(store.get(id).attempts).toBe(1);expect(reconciles).toBe(0);expect(store.db.query("SELECT 1 FROM run_events WHERE run_id=? AND type IN ('RestartContinuation','ReadOnlyRerun','AgentStalled')").all(id)).toHaveLength(0);if(scenario==='tools-confirmed'){const row=store.calls(id)[0]!;const saved=await store.readArtifact({hash:row.blob!,bytes:row.bytes!}) as any;expect(saved.error.outcomeCertainty).toBe('unknown');expect(saved.error.code).toBe('NATIVE_TOOL_OUTCOME_UNKNOWN');}}finally{store.close();await rm(root,{recursive:true,force:true});}
 },15000);
+test('cold compaction stores its own uncertain error even when interruption is unconfirmed',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'uc-compacted-unit-')),store=await Store.open(root,join(root,'data'));store.acquire();
+ try{
+  const native=Object.create(OpenCodeAdapter.prototype) as any;let creates=0,released:string|undefined;
+  const marker={id:'cut',type:'compaction',status:'completed',reason:'auto',time:{created:2},summary:'checkpoint'};
+  Object.assign(native,{ctx:{session:{get:async()=>({outcome:'succeeded'}),context:async()=>[marker]}},bind:async()=>({}),guard:async()=>{},verify(){}});
+  const adapter:DurableAdapter={async create(p){creates++;return native.attempt({prepared:p});},async reconcile(){throw Error('must not reconcile into a replacement');},async interruptPrepared(){return 'unknown';},releaseTranscript(id){released=id;}};
+  const controller=new Controller(store,adapter),id=await controller.propose({source:'return await agent("task");',args:null,workspace:root,origin:'origin',policy:{},models:{},baseline:null});
+  controller.approve(id,store.get(id).identity);const result=await controller.execute(id,store.get(id).identity,null),row=store.calls(id)[0]!;
+  expect(creates).toBe(1);expect(store.get(id).attempts).toBe(1);expect(released).toBe(row.session_id);
+  expect(await store.readArtifact({hash:row.blob!,bytes:row.bytes!})).toMatchObject({ok:false,error:{code:'NATIVE_INPUT_HISTORY_UNAVAILABLE',retryable:false,outcomeCertainty:'unknown'}});
+  expect(result.state).toBe('failed');expect(store.head(id).state).toBe('failed');expect(row.release_seq).toBeNull();
+ }finally{store.close();await rm(root,{recursive:true,force:true});}
+},15000);
 for(const parallel of [false,true])for(const scenario of ['complete-mismatch','complete-missing','contradictory'] as const)test('live native terminal controller '+scenario+' '+(parallel?'parallel':'direct'),async()=>{
  const root=await mkdtemp(join(tmpdir(),'uc-terminal-unit-')),store=await Store.open(root,join(root,'data'));store.acquire();let creates=0,reconciles=0;
  const native=Object.create(OpenCodeAdapter.prototype) as any;
