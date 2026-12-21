@@ -151,12 +151,14 @@ test('feature-factory measures size by default; an overrun never fails a verifie
   added:{application:8,test:2,generated:3},estimate:plan.estimate,delta:{application:7,test:2,generated:3},
   binaryPaths:['fixture.png'],unclassifiedPaths:[],persistenceOrCoordination:'none'});
 });
-test('feature-factory leaves size totals, delta and path lists unavailable when classified additions do not cover numstat',async()=>{
+test('feature-factory keeps size path lists when rows reconcile even if additions do not',async()=>{
  const unclassified={...size,rawAdded:14,paths:[...size.paths.slice(0,-1),{path:'LICENSE',kind:'unclassified',added:1}]};
- for(const receipt of [unclassified,{...size,rawPathCount:6},{...size,rawAdded:12}]){
+ for(const [receipt,unclassifiedPaths,binaryPaths] of [
+  [unclassified,['LICENSE'],['fixture.png']], [{...size,rawPathCount:6},null,null], [{...size,rawAdded:12},[],['fixture.png']],
+ ] as const){
   const run=await build({sizeReceipt:true,review:'none'},label=>label==='size-receipt'?receipt:undefined);
   expect(run.value).toMatchObject({status:'complete',sizeReceipt:{candidate:{head:size.head,diffHash:size.diffHash},added:null,delta:null,
-   unclassifiedPaths:null,binaryPaths:null}});
+   unclassifiedPaths,binaryPaths}});
  }
 });
 test('deep-code-review sends the contract to reviewers and the existing skeptic',async()=>{
@@ -169,6 +171,12 @@ test('deep-code-review sends the contract to reviewers and the existing skeptic'
  for(const label of ['review:correctness','verify:app.ts'])expect(run.prompts[label]).toContain(requirement);
  expect(run.value.confirmed).toMatchObject([{file,verdict}]);
 });
+for(const dimensions of ['correctness',null,['correctness',1]])test(`deep-code-review rejects malformed dimensions: ${JSON.stringify(dimensions)}`,async()=>{
+ const run=await runCatalog('deep-code-review',{dimensions},label=>label==='scope'?{diffCommand:'git diff',files:['app.ts'],summary:'s'}:{findings:[]});
+ expect(run.value).toEqual({error:expect.stringContaining('args.dimensions')});
+ expect(run.labels.some(label=>label.startsWith('review:'))).toBe(false);
+});
+
 test('deep-code-review reports incomplete coverage when no dimensions are selected',async()=>{
  const run=await runCatalog('deep-code-review',{dimensions:[]},label=>label==='scope'?{diffCommand:'git diff',files:['app.ts'],summary:'s'}:undefined);
  expect(run.labels).toEqual(['scope']);
@@ -197,7 +205,7 @@ for(const [name,result,reason] of [
  ['error',{error:'Review failed',confirmed:[repairable]},'Review failed'],
  ['missing confirmed',{},'Review result has no confirmed findings array.'],
  ['invalid confirmed',{confirmed:{}},'Review result has no confirmed findings array.'],
- ['incomplete',{confirmed:[repairable],reviewIncomplete:true,report:'Reviewer unavailable.'},'Reviewer unavailable.'],
+ ['invalid unresolved',{confirmed:[repairable],unresolved:null},'unresolved'],
 ] as const)test(`feature-factory treats a review result with ${name} as incomplete`,async()=>{
  for(const review of ['per-module','final']){
   const run=await runCatalog('feature-factory',{stage:'build',approvedPlan:plan,sizeReceipt:false,review},undefined,undefined,
@@ -206,6 +214,21 @@ for(const [name,result,reason] of [
   expect(run.value).toMatchObject({status:'partial',reviewIncomplete:true,reviewIncompleteReason:expect.stringContaining(reason)});
   expect(run.labels).toEqual(['build:app','verify']);
  }
+});
+
+test('feature-factory processes confirmed findings even when review coverage is incomplete',async()=>{
+ const outside={...finding('src/app/unrelated.ts'),verdict:{refuted:false,reasoning:'verified',inContract:false,recommend:'decline'}};
+ const unverified=finding('src/app/unverified.ts');
+ const result={confirmed:[repairable,outside,unverified],reviewIncomplete:true,report:'Reviewer unavailable.'};
+ const run=await runCatalog('feature-factory',{stage:'build',approvedPlan:plan,sizeReceipt:false},
+  label=>label==='repair:app'?{status:'done',summary:'Fixed',decisionsNeeded:[]}:undefined,undefined,
+  {children:{'deep-code-review':`return ${JSON.stringify(result)}`}});
+ expect(run.labels).toEqual(['build:app','repair:app','verify']);
+ expect(run.prompts['repair:app']).toContain(repairable.file);
+ expect(run.prompts['repair:app']).not.toContain(outside.file);
+ expect(run.prompts['repair:app']).not.toContain(unverified.file);
+ expect(run.value).toMatchObject({status:'partial',reviewIncomplete:true,reviewIncompleteReason:result.report,unresolvedFindings:[unverified],
+  decisionsNeeded:[{summary:outside.title,recommend:'decline',blocks:false}]});
 });
 
 test('feature-factory reports confirmed rows with missing or malformed verdicts as unresolved',async()=>{

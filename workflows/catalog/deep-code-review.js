@@ -135,6 +135,11 @@ const ALL_DIMENSIONS = [
 // five reviewers don't each burn tokens rediscovering the diff.
 // ---------------------------------------------------------------------------
 
+const dimensions = args?.dimensions
+if (dimensions !== undefined && (!Array.isArray(dimensions) || !dimensions.every(key => typeof key === 'string'))) {
+  return { error: 'deep-code-review requires args.dimensions to be an array of strings when supplied.' }
+}
+
 phase('Scope')
 
 const contract = args?.contract
@@ -160,8 +165,7 @@ const scope = await agent(
   { label: 'scope', effort: 'low', schema: SCOPE_SCHEMA },
 )
 
-const dimensions = args?.dimensions
-const unsupported = Array.isArray(dimensions) ? dimensions.filter(key => !ALL_DIMENSIONS.some(d => d.key === key)) : []
+const unsupported = dimensions?.filter(key => !ALL_DIMENSIONS.some(d => d.key === key)) || []
 const dimensionGap = unsupported.length ? `Unsupported review dimensions: ${unsupported.join(', ')}.` : ''
 if (!scope || scope.files.length === 0) {
   const report = scope ? 'Nothing to review: no diff found for the given target.' : 'Review incomplete: scope unavailable.'

@@ -227,7 +227,7 @@ phase('Stabilize')
 
 let rounds = 0
 let verification = null
-let failedChecks = [], skippedChecks = []
+let failedChecks = []
 const failedCheckHistory = []
 let previous = null
 let stopReason
@@ -240,6 +240,7 @@ while (true) {
      Do not edit or commit. Cluster failures by root cause — not one entry per failing test.
      Set passed to true only if all checks ran and passed. Say what could not run in summary.
      Return failedChecks separately: the exact command, numeric exitCode, and short outputExcerpt for every failed check.
+     List any check you could not run in failedChecks with exitCode -1 and the reason as outputExcerpt.
      Include no secrets in excerpts.
      On failure, run this Bash snippet from the repository root and return its hash as candidateHash only on success.
 
@@ -258,21 +259,11 @@ while (true) {
     { label: `verify:r${rounds + 1}`, phase: 'Stabilize', schema: VERIFY_SCHEMA },
   ).catch(() => null)
   if (!verification) { stopReason = 'verifier_unavailable'; break }
-  if (verification.passed) {
-    failedCheckHistory.push(...failedChecks, ...skippedChecks)
-    break
-  }
+  failedCheckHistory.push(...failedChecks)
+  if (verification.passed) break
 
-  const checks = verification.failedChecks || []
-  const commands = new Set(checks.map(c => c.command.trim()))
-  const skipped = []
-  for (const check of [...failedChecks, ...skippedChecks]) {
-    if (commands.has(check.command.trim())) failedCheckHistory.push(check)
-    else skipped.push(check)
-  }
-  skippedChecks = skipped
-  failedChecks = checks
-  const failureIds = [...new Set(checks.map(c => JSON.stringify([c.command.trim(), c.exitCode])))].sort()
+  failedChecks = verification.failedChecks || []
+  const failureIds = [...new Set(failedChecks.map(c => JSON.stringify([c.command.trim(), c.exitCode])))].sort()
   const receipt = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(verification.candidateHash) && failureIds.length
     ? JSON.stringify([verification.candidateHash, failureIds]) : null
   if (receipt && receipt === previous) { stopReason = 'no_progress'; break }
@@ -298,7 +289,7 @@ while (true) {
 }
 
 const green = verification?.passed === true
-const summary = verification ? verification.summary || (green ? 'Verification passed.' : 'Verification failed.')
+const summary = verification ? (verification.summary.trim() ? verification.summary : green ? 'Verification passed.' : 'Verification failed.')
   : (rounds ? 'Final recheck unavailable; last failures were not rechecked.' : 'Verifier unavailable.')
 return {
   package: pkg,
@@ -309,8 +300,7 @@ return {
   rounds,
   verification: summary,
   failedCheckHistory,
-  failedChecks: green ? [] : [...(verification ? failedChecks : failedChecks.map(check => ({ ...check, rechecked: false }))),
-    ...skippedChecks.map(check => ({ ...check, rechecked: false }))],
+  failedChecks: green ? [] : verification ? failedChecks : failedChecks.map(check => ({ ...check, rechecked: false })),
   remaining: green ? [] : !verification ? ['verifier unavailable']
     : verification.failures?.length ? verification.failures : ['No repair cluster was available.', summary],
   ...(stopReason ? { stopReason } : {}),

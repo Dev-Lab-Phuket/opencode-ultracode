@@ -144,12 +144,13 @@ const findingEvidence = f => `${f.verdict.receipt?.trim() || `${f.file}:${f.line
 const reviewGaps = []
 for (const entry of reviews) {
   const result = entry?.result
-  if (Array.isArray(result?.unresolved)) unresolvedFindings.push(...result.unresolved)
   const reason = !object(result) ? 'Review result is not an object.'
     : 'error' in result ? (text(result.error) ? result.error : 'Review returned an error.')
     : !Array.isArray(result.confirmed) ? 'Review result has no confirmed findings array.'
-    : result.reviewIncomplete === true ? (text(result.report) ? result.report : 'Review reported incomplete coverage.') : null
+    : 'unresolved' in result && !Array.isArray(result.unresolved) ? 'Review result has an invalid unresolved findings array.' : null
   if (reason) { reviewGaps.push(reason); continue }
+  if (result.unresolved) unresolvedFindings.push(...result.unresolved)
+  if (result.reviewIncomplete === true) reviewGaps.push(text(result.report) ? result.report : 'Review reported incomplete coverage.')
   for (const finding of result.confirmed) {
     const v = finding?.verdict
     if (!object(v) || v.refuted !== false || typeof v.reasoning !== 'string' || typeof v.inContract !== 'boolean' ||
@@ -209,14 +210,15 @@ if (measure) {
   ) : null
   const measured = sha(receipt?.head) && sha(receipt?.diffHash) ? receipt : null
   const totals = measured && Object.fromEntries(SIZE_KEYS.map(k => [k, measured.paths.filter(p => p.kind === k).reduce((n, p) => n + p.added, 0)]))
-  const added = totals && new Set(measured.paths.map(p => p.path)).size === measured.paths.length &&
-    measured.paths.length === measured.rawPathCount && measured.paths.every(p => SIZE_KEYS.includes(p.kind) || p.added === 0) &&
+  const rowsReconciled = measured && new Set(measured.paths.map(p => p.path)).size === measured.paths.length &&
+    measured.paths.length === measured.rawPathCount
+  const added = rowsReconciled && measured.paths.every(p => SIZE_KEYS.includes(p.kind) || p.added === 0) &&
     Object.values(totals).reduce((sum, n) => sum + n, 0) === measured.rawAdded ? totals : null
   sizeReceipt = { baseSha, candidate: measured ? { head: measured.head, diffHash: measured.diffHash } : null,
     added: added || null, estimate: plan.estimate || null,
     delta: added && plan.estimate ? Object.fromEntries(SIZE_KEYS.map(k => [k, added[k] - plan.estimate[k]])) : null,
-    unclassifiedPaths: added ? measured.paths.filter(p => p.kind === 'unclassified').map(p => p.path) : null,
-    binaryPaths: added ? measured.paths.filter(p => p.kind === 'binary').map(p => p.path) : null,
+    unclassifiedPaths: rowsReconciled ? measured.paths.filter(p => p.kind === 'unclassified').map(p => p.path) : null,
+    binaryPaths: rowsReconciled ? measured.paths.filter(p => p.kind === 'binary').map(p => p.path) : null,
     persistenceOrCoordination: measured?.persistenceOrCoordination || null }
 }
 const decisionsNeeded = dedupe(decisions)
