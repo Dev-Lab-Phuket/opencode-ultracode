@@ -7,6 +7,7 @@ import {deliveryText} from '../storage/digests';
 import {terminalRunStates} from '../control/run-states';
 import {RELAY_PROVIDER,RELAY_MODEL,relay,releaseHeld,isHeld,relayReady,type RelayOwner} from './relay';
 import {originDirectory} from './origin';
+import {Transcripts} from './transcript';
 /**
  * One run session per workflow attempt, a child of the launching lead. Its single relay turn stays open while the
  * workflow runs, so the host reports to the lead once: when that turn answers with the consolidated result.
@@ -33,6 +34,7 @@ export interface RunSessionDeps {
 type Message=Awaited<ReturnType<Context['session']['context']>>[number];
 const assistantText=(m:Message)=>m.type==='assistant'?m.content.filter(c=>c.type==='text').map(c=>c.type==='text'?c.text:'').filter(t=>t.length>0).join('\n\n'):undefined;
 export class RunSessions implements RelayOwner {
+ private transcripts=new Transcripts();
  private closingAt=0;private shutting=false;private stopping:(()=>void)|undefined;private stopped=new Promise<void>(resolve=>{this.stopping=resolve;});
  /** Host calls made while the service shuts down may never settle; shutdown abandons them, and restart recovery redoes the step. */
  private live<T>(work:Promise<T>):Promise<T>{if(this.shutting)return Promise.reject(Error('SERVICE_SUSPENDED'));return Promise.race([work,this.stopped.then(()=>{throw Error('SERVICE_SUSPENDED');})]);}
@@ -41,7 +43,7 @@ export class RunSessions implements RelayOwner {
  closing(){this.closingAt=Date.now();}
  /** The service is suspended: abandon pending run-session host calls so shutdown never waits on them. */
  abort(){this.shutting=true;this.stopping?.();}
- detach(){relay.owners.delete(this);}
+ detach(){this.transcripts.clear();relay.owners.delete(this);}
  private row(runId:string){return this.store.db.query('SELECT * FROM run_sessions WHERE run_id=?').get(runId) as Row|null;}
  private bySession(sessionID:string){return this.store.db.query("SELECT * FROM run_sessions WHERE session_id=? AND mode='relay'").get(sessionID) as Row|null;}
  private setLegacy(runId:string){this.store.transaction(()=>this.store.db.query("INSERT INTO run_sessions VALUES(?,'','legacy',NULL) ON CONFLICT(run_id) DO UPDATE SET mode='legacy'").run(runId));}
@@ -72,7 +74,7 @@ export class RunSessions implements RelayOwner {
    this.setLegacy(runId);return undefined;
   }
  }
- private async started(runId:string,sessionID:string){return (await this.deps.host(runId).session.context({sessionID})).some(m=>m.type==='user');}
+ private async started(runId:string,sessionID:string){this.transcripts.track(sessionID);return (await this.transcripts.read(this.deps.host(runId),sessionID)).some(m=>m.type==='user');}
  private async session(runId:string){
   const ctx=this.deps.host(runId);
   let row=this.row(runId);
@@ -137,25 +139,27 @@ export class RunSessions implements RelayOwner {
   let row:Row|null;try{row=this.bySession(sessionID);}catch{return;}if(!row||row.delivery_id)return;
   const runId=row.run_id,at=Date.now();if(at-this.closingAt<10_000)return;
   void (async()=>{for(let i=0;i<25;i++){await Bun.sleep(200);if(!relay.owners.has(this)||Date.now()-this.closingAt<10_000)return;
-   let messages:Message[];try{messages=await this.deps.host(runId).session.context({sessionID});}catch{continue;}
+   let messages:Message[];try{messages=await this.transcripts.read(this.deps.host(runId),sessionID);}catch{continue;}
    if(messages.some(m=>m.type==='idle'&&(m as {outcome?:string}).outcome==='interrupted'&&((m as {time?:{created?:number}}).time?.created??0)>=at-2000)){if(this.row(runId)?.delivery_id)return;try{this.deps.stop(runId);}catch{/* already settled */}return;}
   }})().catch(()=>{});
  }
  /** A run that settled without a completion delivery (for example stopped while paused) still ends its held turn. */
  settled(runId:string){
-  const row=this.row(runId);if(!row||row.mode!=='relay'||row.delivery_id||!isHeld(row.session_id))return;
+  const row=this.row(runId);if(!row||row.mode!=='relay')return;
+  this.transcripts.forget(row.session_id);
+  if(row.delivery_id||!isHeld(row.session_id))return;
   let state:string;try{state=this.store.head(runId).state;}catch{return;}
   if(terminalRunStates.has(state)&&!this.store.db.query('SELECT 1 FROM completion_deliveries WHERE run_id=?').get(runId))releaseHeld(row.session_id,'Workflow '+state+'.');
  }
  /** The result was answered and a later idle closed that period, so the host has already reported it to the lead. */
  private async reported(runId:string,sessionID:string,text:string){
-  const messages=await this.deps.host(runId).session.context({sessionID});const expected=fingerprint(text);
+  const messages=await this.transcripts.read(this.deps.host(runId),sessionID);const expected=fingerprint(text);
   const index=messages.findIndex(m=>{const content=assistantText(m);return content!==undefined&&fingerprint(content)===expected;});
   return index>=0&&messages.slice(index+1).some(m=>m.type==='idle');
  }
  /** The answer is a completed assistant message: the host reports it to the lead when the run session settles. */
  private async delivered(runId:string,sessionID:string,text:string){
-  const messages=await this.deps.host(runId).session.context({sessionID});const expected=fingerprint(text);
+  const messages=await this.transcripts.read(this.deps.host(runId),sessionID);const expected=fingerprint(text);
   return messages.some(m=>{const content=assistantText(m);return content!==undefined&&!!(m as {time?:{completed?:number}}).time?.completed&&fingerprint(content)===expected;});
  }
  delivery(runId:string):Delivery{

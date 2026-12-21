@@ -2,6 +2,10 @@
 
 Authorized workflows reconstruct automatically after restart, replaying completed results from the unchanged agent-call prefix rather than executing those calls again. Interrupted agents continue in their existing native session where possible. The restart counter records recovery requests, not proof that an agent has resumed useful work.
 
+## Compacted agent history
+
+Ultracode can verify a compacted transcript when it observed that exact compaction marker while it was still running. If the marker was missed, or OpenCode or the plugin restarted and lost the in-memory observation, the attempt reports `NATIVE_INPUT_HISTORY_UNAVAILABLE` with `outcomeCertainty: unknown`. Ultracode cannot verify which inputs the agent received, so it refuses further tools before they run and does not accept the result or rerun the attempt automatically. Check for effects already applied before retrying the workflow in place, which reruns this agent.
+
 ## Interrupted native tools
 
 With `resumeInterruptedTools: true` (the default), restart recovery checks whether the owned child still has active native execution before continuing an interrupted tool turn. A confirmed inactive child receives a durable continuation in the **same session and attempt**, carrying its existing transcript and instructions to inspect uncertain effects before continuing. OpenCode resumes the conversation and terminalizes orphaned tool records; Ultracode never directly invokes the old tool or rewrites its result. Completed sibling calls are retained.

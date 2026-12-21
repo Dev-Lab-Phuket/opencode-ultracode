@@ -7,6 +7,7 @@ export function mockProvider() {
   let responses:string[]=[];let holdAfter=Infinity;
   let responder:((body:any)=>{text?:string;tool?:{name:string;input:unknown}})|undefined;
   let holdWhen:((body:any)=>boolean)|undefined;
+  let summarize:(()=>Promise<string>)|undefined;
   const held=new Set<()=>void>();
   let limit:{remaining:number;status:number;headers:Record<string,string>;body:unknown;match?:(body:any)=>boolean}|undefined;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0,
@@ -18,7 +19,8 @@ export function mockProvider() {
       // `<background-result kind="subagent" ...>` from 2.4. Match the report, not one exact wrapper.
       // That turn belongs to the parent, not the child under test, so it must not count as a primary request.
       const completion = (body.messages ?? []).some((message: any) => { const text = JSON.stringify(message.content); return text.includes("Ultracode workflow completed. Consolidated result follows.") || (message.role === "user" && /<subagent sessionID=|<background-result [^>]*kind=\\?"subagent\\?"/.test(text)); });
-      const primary = (body.tools?.length ?? 0) > 0 && !completion;
+      const summary=summarize&&JSON.stringify(body.messages??[]).includes('You MUST summarize the conversation above')?summarize():undefined;
+      const primary = (body.tools?.length ?? 0) > 0 && !completion && !summary;
       if (primary) {requests++;lastBody=body;}
       if(primary&&limit&&(!limit.match||limit.match(body))&&limit.remaining-->0)return new Response(JSON.stringify(limit.body),{status:limit.status,headers:{'content-type':'application/json',...limit.headers}});
       if (primary && (mode === "hold" || requests>holdAfter || holdWhen?.(body))) {
@@ -37,7 +39,7 @@ export function mockProvider() {
       const call = primary && selected && (!hadTool||forceNextTool);if(call)forceNextTool=false;
       const delta = call ? { tool_calls: [{ index: 0, id: "call_m0", type: "function", function: {
         name: selected.name, arguments: JSON.stringify(selected.input),
-      } }] } : { content: primary?(custom?.text??responses.shift()??responseText):responseText };
+      } }] } : { content: summary?await summary:primary?(custom?.text??responses.shift()??responseText):responseText };
       const chunks = [
         { choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] },
         { choices: [{ index: 0, delta, finish_reason: null }] },
@@ -52,6 +54,7 @@ export function mockProvider() {
   return { url: "http://127.0.0.1:" + server.port + "/v1",
     setLimit(count:number,status:number,body:unknown,headers:Record<string,string>={},match?:(body:any)=>boolean){limit={remaining:count,status,body,headers,match};},
     setResponder(value:typeof responder){responder=value;},
+    setSummary(value:typeof summarize){summarize=value;},
     holdWhen(predicate:(body:any)=>boolean){holdWhen=predicate;},
     setMode(value: typeof mode) { mode = value; tool = undefined; },
     setTool(name: string, input: unknown) { mode = "success"; tool = { name, input }; },

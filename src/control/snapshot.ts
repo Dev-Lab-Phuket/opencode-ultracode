@@ -9,6 +9,7 @@ import {isolations} from '../workspaces/agent-isolation';
 import {terminalRunStates as terminal,type ControlService} from './service';
 import {attemptInspection} from './inspection';
 import {nativeUsage} from '../agents/usage';
+import {readActiveTranscript} from '../host/transcript';
 import {displayState,launchPresentation} from './display';
 import {lstat} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -200,7 +201,7 @@ async function viewSnapshotDetails(ctx:Context,service:ControlService,input:stri
      toolsTotal=Math.max(toolsTotal,tools.length);
     }else if(memo){tools=memo.tools;usage=memo.usage as typeof usage;toolsTotal=tools.length;}
     else if(expiredAt===null)try{
-     const messages=await ctx.session.context({sessionID:attempt.session_id}),assistants=messages.filter(m=>m.type==='assistant');
+     const messages=await readActiveTranscript(ctx,attempt.session_id),assistants=messages.filter(m=>m.type==='assistant');
      if(isCurrent){const last=messages.at(-1) as {type?:string;time?:{completed?:number};retry?:{at?:unknown;attempt?:unknown;error?:{message?:unknown}}}|undefined;if(last?.type==='assistant'&&!last.time?.completed&&typeof last.retry?.at==='number')providerRetry={at:last.retry.at,attempt:Number(last.retry.attempt)||0,reason:String(last.retry.error?.message??'provider retry').slice(0,200)};
       for(const {time} of assistants){if(!time)continue;startedAt=Math.min(startedAt??Infinity,time.created);if(typeof time.completed==='number')endedAt=Math.max(endedAt??-Infinity,time.completed);}if(!child?.outcome)endedAt=null;}
      tools=snapshotTools(assistants.flatMap(m=>m.content.filter(c=>c.type==='tool')));toolsTotal=tools.length;usage=nativeUsage(assistants)??usage;if(!isCurrent)remember(attemptViews,attemptKey,{tools,usage});

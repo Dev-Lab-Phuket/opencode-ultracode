@@ -25,6 +25,7 @@ import {adapterTiming} from './test-timing';
 import {modelLookup} from './models';
 import {resolveOriginAgent,originDirectory} from './origin';
 import {progressionError} from '../roadmap/progression';
+import {Transcripts,nativeHistoryFailure,readActiveTranscript} from './transcript';
 type Session=Awaited<ReturnType<Context['session']['get']>>;
 type ToolCall={sessionID:string;messageID:string;id:string};
 const toolCallKey=(messageID:string,id:string,name:string)=>JSON.stringify([messageID,id,name]);
@@ -73,8 +74,9 @@ export interface NativeRun {
  ownsSession(sessionID:string):boolean;
  authorizeSession?(sessionID:string,guard:()=>Promise<void>):()=>void;
 }
-interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;admission?:Promise<boolean>;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
+interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;transcriptReleased?:boolean;admission?:Promise<boolean>;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
 export class OpenCodeAdapter implements DurableAdapter {
+ private transcripts?:Transcripts;
  private bindings=new Map<string,Binding>();
  private registrations:{dispose():Promise<void>}[]=[];
  private authorizations=new Map<string,()=>void>();
@@ -159,9 +161,19 @@ export class OpenCodeAdapter implements DurableAdapter {
   if(this.config.inheritOriginPermissions&&digest([agent?.permissions??[],origin.permissions??[]])!==digest([binding.agentRules,binding.origin.permissions??[]]))throw new Tool.Error({message:'ORIGIN_POLICY_DRIFT'});
   return binding;
  }
+ private transcript(sessionID:string){
+  this.transcripts??=new Transcripts();
+  const binding=this.bindings?.get(sessionID);
+  if(!this.suspended&&binding?.transcriptReleased!==true)this.transcripts.track(sessionID);
+  return this.transcripts.read(this.ctx,sessionID);
+ }
+ releaseTranscript(sessionID:string){
+  const binding=this.bindings.get(sessionID);if(binding)binding.transcriptReleased=true;
+  this.transcripts?.forget(sessionID);
+ }
  private async executableAuthority(sessionID:string,messageID:string):Promise<Binding|undefined>{
   const b=await this.guard(sessionID);if(!b)return;
-  const transcript=await this.ctx.session.context({sessionID});
+  const transcript=await this.transcript(sessionID).catch(error=>{const failure=nativeHistoryFailure(error);if(failure)throw new ToolRefusal(failure.error.code,failure.error.code+': '+failure.error.message);throw error;});
   const execution=await this.ctx.session.get({sessionID});this.verify(execution,b);
   const inputs=transcript.filter(m=>m.type==='user'),expected=[b.prepared.inputId,...this.repairs(b.prepared).map(r=>r.id)];
   if(inputs.length!==expected.length||inputs.some((m,i)=>m.id!==expected[i]))throw new Tool.Error({message:'EXCLUSIVE_INPUT_REQUIRED'});
@@ -317,7 +329,7 @@ export class OpenCodeAdapter implements DurableAdapter {
  private async inspectNative(p:Prepared,readOnly=false){
   const b=await this.bind(p);const session=await this.ctx.session.get({sessionID:p.sessionId});this.verify(session,b);
   await this.guard(p.sessionId);
-  const messages=await this.ctx.session.context({sessionID:p.sessionId});
+  const messages=await this.transcript(p.sessionId);
   // Stall progress: any change to assistant output or idle records.
   const progress=fingerprint(messages.filter(m=>m.type==='assistant'||m.type==='idle'));
   // The host's own provider retry (rate limit, overload) holds an unfinished turn until retry.at; it is waiting, not silent.
@@ -396,7 +408,7 @@ export class OpenCodeAdapter implements DurableAdapter {
   if(refused.size)return 'All tool calls in the final turn were refused: '+[...refused].slice(0,6).join(', ')+(refused.size>6?', …':'');
  }
  private async readOnlyRecovery(p:Prepared){return mutationActions.every(action=>this.denied(p.spec.role,action));}
- async retireReadOnly(p:Prepared):Promise<'confirmed'|'unknown'>{if(!await this.readOnlyRecovery(p))return 'unknown';return this.interruptPrepared(p);}
+ async retireReadOnly(p:Prepared):Promise<'confirmed'|'unknown'>{if(!await this.readOnlyRecovery(p))return 'unknown';const answer=await this.interruptPrepared(p);if(answer==='confirmed')this.releaseTranscript(p.sessionId);return answer;}
  private attempt(b:Binding):Attempt{
   let stopped=false;let confirmed:Outcome|undefined;
   // Each inspection reads and fingerprints the whole transcript. Back off from pollMs to maxPollMs while the
@@ -404,7 +416,7 @@ export class OpenCodeAdapter implements DurableAdapter {
   let delay=0,seen:string|undefined;
   const result=(async():Promise<Outcome>=>{while(!stopped&&!this.suspended){try{const state=await this.inspect(b.prepared);if(state.value)return state.value;if(!state.stalled&&state.interruptedTurn&&await this.resumeInterruptedTools(b.prepared,state)){delay=0;seen=undefined;continue;}if(state.stalled)return {ok:false,error:{code:'AGENT_STALLED',message:'No native output within the stall window',retryable:false,outcomeCertainty:'known_terminal'},usage:state.usage};
     const shape=JSON.stringify([state.session?.outcome??null,state.session?.time?.idle??null,state.permissions?.length??0,!!state.retry]);const timing=adapterTiming();delay=shape===seen?Math.min(Math.max(delay*2,timing.pollMs),timing.maxPollMs):timing.pollMs;seen=shape;
-   }catch(e){return this.contradictoryOutcome(e)??{ok:false,error:{code:'RECONCILIATION_UNKNOWN',message:this.interruptionReasons.get(b.prepared.sessionId)??String(e),retryable:false,outcomeCertainty:'unknown'},usage:null};}await Bun.sleep(delay||adapterTiming().pollMs);}return confirmed??{ok:false,error:{code:'SETTLEMENT_UNKNOWN',message:this.interruptionReasons.get(b.prepared.sessionId)??'Native settlement not confirmed after interruption',retryable:false,outcomeCertainty:'unknown'},usage:null};})();
+   }catch(e){return nativeHistoryFailure(e)??this.contradictoryOutcome(e)??{ok:false,error:{code:'RECONCILIATION_UNKNOWN',message:this.interruptionReasons.get(b.prepared.sessionId)??String(e),retryable:false,outcomeCertainty:'unknown'},usage:null};}await Bun.sleep(delay||adapterTiming().pollMs);}return confirmed??{ok:false,error:{code:'SETTLEMENT_UNKNOWN',message:this.interruptionReasons.get(b.prepared.sessionId)??'Native settlement not confirmed after interruption',retryable:false,outcomeCertainty:'unknown'},usage:null};})();
   return {result,interrupt:async()=>{try{this.config.assertCurrent(b.prepared);}catch{stopped=true;return 'unknown';}this.revoked.add(b.prepared.sessionId);await this.ctx.session.interrupt({sessionID:b.prepared.sessionId});for(let i=0;i<adapterTiming().interruptAttempts;i++){try{const state=await this.inspect(b.prepared);if(state.value){confirmed=state.value;stopped=true;return 'confirmed';}}catch{break;}await Bun.sleep(adapterTiming().pollMs);}stopped=true;return 'unknown';}};
  }
  private dispatchAllowed(p:Prepared){try{this.config.assertDispatch?.(p);return true;}catch(error){if(progressionError(error))return false;throw error;}}
@@ -485,13 +497,15 @@ export class OpenCodeAdapter implements DurableAdapter {
     await this.repair(p,entry);return {status:'running',attempt:this.attempt(b)};
    }
    return {status:'unknown'};
-  }catch(error){const contradiction=this.contradictoryOutcome(error);if(contradiction)return {status:'failed',value:contradiction};try{this.recoveryAuthority(p);}catch{return {status:'unknown'};}const unresolved=await this.inspect(p,true).then(s=>s.unresolvedTools||s.activity.some(t=>!['completed','error'].includes(t.state.status))).catch(()=>true);try{this.recoveryAuthority(p);}catch{return {status:'unknown'};}if(!unresolved&&this.dispatchAllowed(p)&&this.config.autoResume&&await this.readOnlyRecovery(p).catch(()=>false)&&await this.retireReadOnly(p)==='confirmed')return {status:'rerun-read-only',reason:String(error)};return {status:'unknown'};}
+  }catch(error){const failure=nativeHistoryFailure(error)??this.contradictoryOutcome(error);if(failure)return {status:'failed',value:failure};try{this.recoveryAuthority(p);}catch{return {status:'unknown'};}
+   const again=await this.inspect(p,true).catch(error=>nativeHistoryFailure(error));if(again&&'ok' in again)return {status:'failed',value:again};
+   const unresolved=!again||again.unresolvedTools||again.activity.some(t=>!['completed','error'].includes(t.state.status));try{this.recoveryAuthority(p);}catch{return {status:'unknown'};}if(!unresolved&&this.dispatchAllowed(p)&&this.config.autoResume&&await this.readOnlyRecovery(p).catch(()=>false)&&await this.retireReadOnly(p)==='confirmed')return {status:'rerun-read-only',reason:String(error)};return {status:'unknown'};}
  }
  /** Safe control-wrapper seam: inspection may await; authority is rechecked before the effect. */
  async interruptPrepared(p:Prepared):Promise<'confirmed'|'unknown'>{
   try{
    this.config.assertCurrent(p);this.revoked.add(p.sessionId);
-   let staleTools=false;try{staleTools=!!(await this.inspect(p,true)).unresolvedTools;}catch(error){staleTools=/CONTRADICTORY_TERMINAL/.test(String(error));/* Identity upgrades may prevent inspection; durable ownership still permits stopping the old session. */}
+   let staleTools=false;try{staleTools=!!(await this.inspect(p,true)).unresolvedTools;}catch(error){staleTools=!!nativeHistoryFailure(error)||/CONTRADICTORY_TERMINAL/.test(String(error));/* Identity upgrades may prevent inspection; durable ownership still permits stopping the old session. */}
    this.config.assertCurrent(p);if(!this.config.ownsSession(p.sessionId))return 'unknown';
    this.revoked.add(p.sessionId);
    // No await between the authoritative durable check and invoking native interruption.
@@ -506,9 +520,9 @@ export class OpenCodeAdapter implements DurableAdapter {
  async deliverCompletion(sessionID:string,id:string,value:JSONValue){
   if(sessionID!==this.config.origin||!id.startsWith('msg_'))throw Error('DELIVERY_IDENTITY_INVALID');
   await this.ctx.session.synthetic({sessionID,id,text:canonical(value),resume:false,metadata:{ultracodeDelivery:id}});
-  const history=await this.ctx.session.context({sessionID});const found=history.filter(m=>m.id===id);
+  const history=await readActiveTranscript(this.ctx,sessionID);const found=history.filter(m=>m.id===id);
   if(found.length&&!(found.length===1&&found[0].type==='synthetic'&&found[0].text===canonical(value)))throw Error('DELIVERY_CONFLICT');
  }
  capabilities(){return {host:this.ctx.app.version,roles:['reader','writer','reviewer','verifier'],worktrees:false,patch:false,unknownTools:'role-and-user-permissions',readerShell:'deny-by-default-configurable',inheritOriginPermissions:this.config.inheritOriginPermissions===true,externalProcesses:'Native shell is permissioned, not OS isolated; detached effects may remain uncertain'};}
- async close(){for(const wait of this.idleWaits?.values()??[])wait.abort.abort();this.idleWaits?.clear();if(!this.suspended)for(const b of this.bindings.values()){try{this.config.assertCurrent(b.prepared);}catch{continue;}this.revoked.add(b.prepared.sessionId);await this.ctx.session.interrupt({sessionID:b.prepared.sessionId}).catch(()=>{});}for(const release of this.authorizations.values())release();for(const registration of this.registrations.reverse())await registration.dispose();}
+ async close(){for(const id of this.bindings.keys())this.releaseTranscript(id);for(const wait of this.idleWaits?.values()??[])wait.abort.abort();this.idleWaits?.clear();if(!this.suspended)for(const b of this.bindings.values()){try{this.config.assertCurrent(b.prepared);}catch{continue;}this.revoked.add(b.prepared.sessionId);await this.ctx.session.interrupt({sessionID:b.prepared.sessionId}).catch(()=>{});}for(const release of this.authorizations.values())release();for(const registration of this.registrations.reverse())await registration.dispose();}
 }
