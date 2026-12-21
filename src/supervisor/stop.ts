@@ -12,7 +12,7 @@ export async function settleStop(store:Store,adapter:DurableAdapter,id:string):P
    else if(observed.status==='completed'||observed.status==='failed'){try{const value=outcome(observed.value);confirmed=value.ok?observed.status==='completed':observed.status==='failed'&&value.error.outcomeCertainty!=='unknown';}catch{confirmed=false;}}
   }
   if(!confirmed){uncertain=true;continue;}
-  store.transaction(()=>{current();store.db.query('UPDATE host_calls SET state=? WHERE run_id=? AND ordinal=?').run('cancelled',id,row.ordinal);store.db.query('UPDATE attempts SET state=? WHERE id=?').run('cancelled',row.attempt_id);store.event(id,'ControlSettled',{action:'stop-attempt',ordinal:row.ordinal,attemptId:row.attempt_id});});
+  store.transaction(()=>{current();store.db.query('UPDATE host_calls SET state=? WHERE run_id=? AND ordinal=?').run('cancelled',id,row.ordinal);store.db.query('UPDATE attempts SET state=? WHERE id=?').run('cancelled',row.attempt_id);store.event(id,'ControlSettled',{action:'stop-attempt',ordinal:row.ordinal,attemptId:row.attempt_id});});adapter.releaseTranscript?.(row.session_id);
  }
  const state=uncertain?'failed':'stopped';store.transaction(()=>{store.db.query('UPDATE runs SET state=? WHERE id=?').run(state,id);store.event(id,'ControlSettled',{action:'stop',state,uncertain});});return state;
 }

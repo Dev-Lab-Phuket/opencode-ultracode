@@ -4,6 +4,7 @@ import type {Snapshot,Prepared} from '../supervisor/controller';
 import {parseJSON,canonical,object} from '../contracts/json';
 import type {Rule} from './policy';
 import {OpenCodeAdapter} from './adapter';
+import type {Transcripts} from './transcript';
 import {installOwnershipBoundary} from './ownership';
 import {invokingWorkspace} from '../workspaces/invoking';
 import type {Controller} from '../supervisor/controller';
@@ -44,7 +45,7 @@ export function recoveryObservation(store:Store,runId:string,p:Prepared,signatur
  store.transaction(()=>store.event(runId,'RestartObservation',{attemptId:p.attemptId,signature,since}));return since;
 }
 /** Install from an approved immutable controller snapshot, never guest metadata. */
-export async function installDurableAdapter(ctx:Context,store:Store,runId:string,autoResume=false,parent?:string,parentDirectory?:string){
+export async function installDurableAdapter(ctx:Context,store:Store,runId:string,autoResume=false,parent?:string,parentDirectory?:string,transcripts?:Transcripts){
  const resumeInterruptedTools=ctx.options.resumeInterruptedTools;if(resumeInterruptedTools!==undefined&&typeof resumeInterruptedTools!=='boolean')throw Error('RESUME_INTERRUPTED_TOOLS_BOOLEAN');
  const failOnRefusedTools=ctx.options.failOnRefusedTools;if(failOnRefusedTools!==undefined&&typeof failOnRefusedTools!=='boolean')throw Error('FAIL_ON_REFUSED_TOOLS_BOOLEAN');
  const boundary=await installOwnershipBoundary(ctx,store);
@@ -83,7 +84,7 @@ export async function installDurableAdapter(ctx:Context,store:Store,runId:string
   assertCurrent:(p:Prepared)=>{const owner=store.assertOwner(),call=store.call(runId,p.ordinal);if(p.runId!==runId||!call||call.attempt_id!==p.attemptId||call.session_id!==p.sessionId||call.input_id!==p.inputId||(call.owner_epoch!==owner.epoch||p.epoch!==owner.epoch)||p.epoch!==call.owner_epoch||call.spec!==canonical(p.spec)||store.get(runId).identity!==row.identity)throw Error('STALE_ATTEMPT');},
   assertExecutable:(p:Prepared)=>{const run=store.head(runId),call=store.call(runId,p.ordinal);if(!['running','recovering','pausing'].includes(run.state)||!call||!['dispatching'].includes(call.state)||call.blob)throw Error('ATTEMPT_NOT_EXECUTABLE');},
   assertDispatch:()=>assertRunDispatch(store,runId),
- });
+ },transcripts);
 }
 
 /** Capture native authority and invoking baseline BEFORE immutable proposal/approval. */

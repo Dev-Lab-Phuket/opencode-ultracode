@@ -106,13 +106,14 @@ export class OpenCodeAdapter implements DurableAdapter {
   throw new ToolRefusal('TOOL_CALL_LIMIT',reason);
  }
  private suspended=false;
+ private closed=false;
  suspend(){this.suspended=true;for(const wait of this.idleWaits?.values()??[])wait.abort.abort();this.idleWaits?.clear();}
- private constructor(readonly ctx:Context,readonly config:NativeRun){}
+ private constructor(readonly ctx:Context,readonly config:NativeRun,private readonly sharedTranscripts?:Transcripts){this.transcripts=sharedTranscripts;}
  private definition(role:string){const configured=this.config.roles?.[role];if(configured)return configured;if(['reader','writer','reviewer','verifier'].includes(role))return {base:profile(role)};if(this.config.hostAgentNames?.includes(role)&&this.config.agents?.[role]===role)return {...this.config.roles?.writer,base:'writer' as const,agent:role};return this.config.roles?.writer??{base:'writer' as const};}
  private denied(role:string,name:string,action?:string){return roleDenied(this.definition(role),name,action);}
  private rules(role:string){return compiledRoleRules(this.definition(role));}
- static async install(ctx:Context,config:NativeRun){
-  const adapter=new OpenCodeAdapter(ctx,config);await adapter.hooks();return adapter;
+ static async install(ctx:Context,config:NativeRun,transcripts?:Transcripts){
+  const adapter=new OpenCodeAdapter(ctx,config,transcripts);await adapter.hooks();return adapter;
  }
  private async bind(p:Prepared):Promise<Binding>{
   this.config.assertCurrent(p);validateSpec(p.spec);profile(this.definition(p.spec.role).base);
@@ -164,7 +165,7 @@ export class OpenCodeAdapter implements DurableAdapter {
  private transcript(sessionID:string){
   this.transcripts??=new Transcripts();
   const binding=this.bindings?.get(sessionID);
-  if(!this.suspended&&binding?.transcriptReleased!==true)this.transcripts.track(sessionID);
+  if(!this.closed&&!this.suspended&&binding?.transcriptReleased!==true)this.transcripts.track(sessionID);
   return this.transcripts.read(this.ctx,sessionID);
  }
  releaseTranscript(sessionID:string){
@@ -524,5 +525,5 @@ export class OpenCodeAdapter implements DurableAdapter {
   if(found.length&&!(found.length===1&&found[0].type==='synthetic'&&found[0].text===canonical(value)))throw Error('DELIVERY_CONFLICT');
  }
  capabilities(){return {host:this.ctx.app.version,roles:['reader','writer','reviewer','verifier'],worktrees:false,patch:false,unknownTools:'role-and-user-permissions',readerShell:'deny-by-default-configurable',inheritOriginPermissions:this.config.inheritOriginPermissions===true,externalProcesses:'Native shell is permissioned, not OS isolated; detached effects may remain uncertain'};}
- async close(){for(const id of this.bindings.keys())this.releaseTranscript(id);for(const wait of this.idleWaits?.values()??[])wait.abort.abort();this.idleWaits?.clear();if(!this.suspended)for(const b of this.bindings.values()){try{this.config.assertCurrent(b.prepared);}catch{continue;}this.revoked.add(b.prepared.sessionId);await this.ctx.session.interrupt({sessionID:b.prepared.sessionId}).catch(()=>{});}for(const release of this.authorizations.values())release();for(const registration of this.registrations.reverse())await registration.dispose();}
+ async close(){this.closed=true;if(!this.sharedTranscripts)this.transcripts?.clear();for(const wait of this.idleWaits?.values()??[])wait.abort.abort();this.idleWaits?.clear();if(!this.suspended)for(const b of this.bindings.values()){try{this.config.assertCurrent(b.prepared);}catch{continue;}this.revoked.add(b.prepared.sessionId);await this.ctx.session.interrupt({sessionID:b.prepared.sessionId}).catch(()=>{});}for(const release of this.authorizations.values())release();for(const registration of this.registrations.reverse())await registration.dispose();}
 }

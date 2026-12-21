@@ -46,7 +46,7 @@ export class RunSessions implements RelayOwner {
  detach(){this.transcripts.clear();relay.owners.delete(this);}
  private row(runId:string){return this.store.db.query('SELECT * FROM run_sessions WHERE run_id=?').get(runId) as Row|null;}
  private bySession(sessionID:string){return this.store.db.query("SELECT * FROM run_sessions WHERE session_id=? AND mode='relay'").get(sessionID) as Row|null;}
- private setLegacy(runId:string){this.store.transaction(()=>this.store.db.query("INSERT INTO run_sessions VALUES(?,'','legacy',NULL) ON CONFLICT(run_id) DO UPDATE SET mode='legacy'").run(runId));}
+ private setLegacy(runId:string){const row=this.row(runId);this.store.transaction(()=>this.store.db.query("INSERT INTO run_sessions VALUES(?,'','legacy',NULL) ON CONFLICT(run_id) DO UPDATE SET mode='legacy'").run(runId));if(row)this.transcripts.forget(row.session_id);}
  mode(runId:string):'relay'|'legacy'{return this.row(runId)?.mode??'relay';}
  /** Directory of a run session that was moved into its run workspace; its units are attached there. */
  placedDirectory(runId:string):string|undefined{
@@ -74,7 +74,12 @@ export class RunSessions implements RelayOwner {
    this.setLegacy(runId);return undefined;
   }
  }
- private async started(runId:string,sessionID:string){this.transcripts.track(sessionID);return (await this.transcripts.read(this.deps.host(runId),sessionID)).some(m=>m.type==='user');}
+ private async started(runId:string,sessionID:string){
+  this.transcripts.track(sessionID);
+  const {messages,compacted}=await this.transcripts.readView(this.deps.host(runId),sessionID);
+  // A completed cut proves this relay existed before; only the prompt wording depends on it.
+  return compacted||messages.some(m=>m.type==='user');
+ }
  private async session(runId:string){
   const ctx=this.deps.host(runId);
   let row=this.row(runId);
@@ -126,7 +131,7 @@ export class RunSessions implements RelayOwner {
    const text=deliveryText(this.store,row.delivery_id);
    // The host reports a busy period's last answer to the lead, so every turn of the reporting period repeats the result.
    // Only a wake after that period settled (a unit or user waking the session later) gets a short answer.
-   if(text!==undefined)return await this.reported(row.run_id,sessionID,text)?'This workflow already reported its result.':text;
+   if(text!==undefined)return (await this.deliveryEvidence(row.run_id,sessionID,text)).reported?'This workflow already reported its result.':text;
   }
   let state:string;try{state=this.store.head(row.run_id).state;}catch{return 'This workflow run is no longer available.';}
   // Running, paused, recovering or still preparing its result: hold until the delivery answers.
@@ -151,21 +156,16 @@ export class RunSessions implements RelayOwner {
   let state:string;try{state=this.store.head(runId).state;}catch{return;}
   if(terminalRunStates.has(state)&&!this.store.db.query('SELECT 1 FROM completion_deliveries WHERE run_id=?').get(runId))releaseHeld(row.session_id,'Workflow '+state+'.');
  }
- /** The result was answered and a later idle closed that period, so the host has already reported it to the lead. */
- private async reported(runId:string,sessionID:string,text:string){
-  const messages=await this.transcripts.read(this.deps.host(runId),sessionID);const expected=fingerprint(text);
-  const index=messages.findIndex(m=>{const content=assistantText(m);return content!==undefined&&fingerprint(content)===expected;});
-  return index>=0&&messages.slice(index+1).some(m=>m.type==='idle');
- }
- /** The answer is a completed assistant message: the host reports it to the lead when the run session settles. */
- private async delivered(runId:string,sessionID:string,text:string){
-  const messages=await this.transcripts.read(this.deps.host(runId),sessionID);const expected=fingerprint(text);
-  return messages.some(m=>{const content=assistantText(m);return content!==undefined&&!!(m as {time?:{completed?:number}}).time?.completed&&fingerprint(content)===expected;});
+ /** A completed answer proves delivery; a later idle proves the host already reported it to the lead. */
+ private async deliveryEvidence(runId:string,sessionID:string,text:string){
+  const {messages,loss}=await this.transcripts.readView(this.deps.host(runId),sessionID),expected=fingerprint(text);
+  const answer=messages.findIndex(m=>{const content=assistantText(m);return content!==undefined&&!!(m as {time?:{completed?:number}}).time?.completed&&fingerprint(content)===expected;});
+  return {status:answer>=0?'accepted':loss?'unknown':'absent',reported:answer>=0&&messages.some((m,i)=>i>answer&&m.type==='idle')} as const;
  }
  delivery(runId:string):Delivery{
   const legacy=()=>this.deps.legacy(runId);
   return {
-   inspect:async id=>{if(this.mode(runId)==='legacy')return legacy().inspect(id);try{const row=this.row(runId),text=deliveryText(this.store,id);if(!row||text===undefined)return 'unknown';if(!await this.deps.host(runId).session.get({sessionID:row.session_id}).then(()=>true,()=>false))return 'absent';return await this.delivered(runId,row.session_id,text)?'accepted':'absent';}catch{return 'unknown';}},
+   inspect:async id=>{if(this.mode(runId)==='legacy')return legacy().inspect(id);try{const row=this.row(runId),text=deliveryText(this.store,id);if(!row||text===undefined)return 'unknown';if(!await this.deps.host(runId).session.get({sessionID:row.session_id}).then(()=>true,()=>false))return 'absent';return (await this.deliveryEvidence(runId,row.session_id,text)).status;}catch{return 'unknown';}},
    send:async(id,value)=>{
     if(this.mode(runId)==='legacy')return legacy().send(id,value);
     const text=deliveryText(this.store,id);if(text===undefined)throw Error('DELIVERY_TEXT_REQUIRED');
@@ -178,7 +178,7 @@ export class RunSessions implements RelayOwner {
     this.store.transaction(()=>this.store.db.query('UPDATE run_sessions SET delivery_id=? WHERE run_id=?').run(id,runId));
     if(!releaseHeld(sessionID,text)){if(!await relayReady(ctx)){this.setLegacy(runId);return legacy().send(id,value);}await this.live(ctx.session.prompt({sessionID,id:'msg_'+randomUUID(),text:RESUME_TEXT,resume:true,metadata:{ultracodeRun:runId}}));}
     // Bounded and shutdown-aware; an unconfirmed delivery is retried by inspect and resend on the next start.
-    for(const deadline=Date.now()+10_000;;){if(await this.delivered(runId,sessionID,text))return;if(Date.now()>=deadline||this.shutting)throw Error('DELIVERY_UNCONFIRMED');await Bun.sleep(50);}
+    for(const deadline=Date.now()+10_000;;){if((await this.deliveryEvidence(runId,sessionID,text)).status==='accepted')return;if(Date.now()>=deadline||this.shutting)throw Error('DELIVERY_UNCONFIRMED');await Bun.sleep(50);}
    },
   };
  }

@@ -9,7 +9,7 @@ export function controlAdapter(ctx:Context,native:OpenCodeAdapter):DurableAdapte
  }
  // Same-session limit continuations retain the native repair/schedule authority checks.
  const continueLimit=(p:Prepared,entry:{id:string;text:string})=>native.continueLimit(p,entry);
- return {continueLimit,interruptPrepared:p=>native.interruptPrepared(p),releaseTranscript:id=>native.releaseTranscript(id),suspend:()=>native.suspend(),create:(p,signal)=>native.create(p,signal),inspect:p=>native.inspect(p),async reconcile(p){
+ return {continueLimit,interruptPrepared:p=>native.interruptPrepared(p),releaseTranscript:id=>native.releaseTranscript(id),suspend:()=>native.suspend(),create:(p,signal)=>native.create(p,signal),inspect:(p,readOnly)=>native.inspect(p,readOnly),async reconcile(p){
   const reconciled=await native.reconcile(p);if(reconciled.status!=='unknown')return reconciled;
   let inspection:Awaited<ReturnType<OpenCodeAdapter['inspect']>>;try{inspection=await native.inspect(p);}catch(error){const value=nativeHistoryFailure(error);return value?{status:'failed',value}:{status:'unknown'};}
   if(!inspection.session.outcome&&inspection.permissions.length>0)return {status:'running',attempt:observed(p)};

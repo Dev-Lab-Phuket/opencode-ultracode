@@ -3,7 +3,7 @@ import {mkdtemp,rm} from 'node:fs/promises';import {join} from 'node:path';impor
 import {buildNative} from '../../scripts/test-native';import {Store} from '../../src/storage/store';import {Controller,type DurableAdapter} from '../../src/supervisor/controller';
 beforeAll(buildNative,60000);
 const noop:DurableAdapter={async create(){throw Error('unexpected');},async reconcile(){return {status:'unknown'};}};
-const child=(root:string,id:string,point:string)=>new Promise<{code:unknown;out:string}>((resolve,reject)=>{execFile(process.execPath,[new URL('./supervisor-crash-child.ts',import.meta.url).pathname,root,id,point],{timeout:10000,killSignal:'SIGKILL',maxBuffer:4096},(error,out,stderr)=>{if(stderr)return reject(Error(stderr));resolve({code:error?.code??0,out});});});
+const child=(root:string,id:string,point:string,scenario='success')=>new Promise<{code:unknown;out:string}>((resolve,reject)=>{execFile(process.execPath,[new URL('./supervisor-crash-child.ts',import.meta.url).pathname,root,id,point,scenario],{timeout:10000,killSignal:'SIGKILL',maxBuffer:4096},(error,out,stderr)=>{if(stderr)return reject(Error(stderr));resolve({code:error?.code??0,out});});});
 test('real owner-process crashes around dispatch/result/release/outbox never duplicate writer',async()=>{
  for(const point of ['before-intent','after-intent','before-dispatch','after-dispatch','before-result','after-result-artifact','after-result','before-release','after-release','before-outbox','after-outbox']){
   const root=await mkdtemp(join(tmpdir(),'uc-crash-'));let store=await Store.open(root,join(root,'private'));store.acquire();
@@ -18,3 +18,15 @@ test('real owner-process crashes around dispatch/result/release/outbox never dup
   }finally{store.close();await rm(root,{recursive:true,force:true});}
  }
 },30000);
+test('after-result process exit keeps an unconfirmed compacted result from replaying',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'uc-compaction-crash-'));let store=await Store.open(root,join(root,'private'));store.acquire();
+ try{
+  const c=new Controller(store,noop),baseline={revision:'fixture'},id=await c.propose({source:'await agent("first");return await agent("must not run");',args:null,workspace:root,origin:'test',policy:{},models:{},baseline});
+  const identity=store.get(id).identity;c.approve(id,identity);store.release();store.close();
+  expect((await child(root,id,'after-result','compacted')).code).toBe(77);
+  store=await Store.open(root,join(root,'private'));store.acquire();
+  expect(store.head(id).state).toBe('failed');expect(store.calls(id)).toHaveLength(1);const row=store.calls(id)[0]!;
+  expect(row.release_seq).toBeNull();expect(await store.readArtifact({hash:row.blob!,bytes:row.bytes!})).toMatchObject({ok:false,error:{code:'NATIVE_INPUT_HISTORY_UNAVAILABLE',retryable:false,outcomeCertainty:'unknown'}});
+  await expect(new Controller(store,noop).execute(id,identity,baseline)).rejects.toThrow('TERMINAL_RESUME_FORBIDDEN');
+ }finally{store.close();await rm(root,{recursive:true,force:true});}
+},15000);

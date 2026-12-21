@@ -34,7 +34,7 @@ export type Reconciliation={status:'completed'|'failed';value:Outcome}|{status:'
 export interface DurableAdapter {create(prepared:Prepared,signal:AbortSignal):Promise<Attempt>;reconcile(prepared:Prepared):Promise<Reconciliation>;continueLimit?(prepared:Prepared,entry:{id:string;text:string}):Promise<Attempt>;interruptPrepared?(prepared:Prepared):Promise<'confirmed'|'unknown'>;releaseTranscript?(sessionID:string):void}
 export interface Delivery {send(id:string,value:unknown):Promise<void>;inspect(id:string):Promise<'accepted'|'absent'|'unknown'>}
 export type Fault=(point:string)=>void;
-type Control={abort:AbortController;pause:boolean;stop?:boolean;pauseQueued?:()=>void};
+type Control={abort:AbortController;pause:boolean;stop?:boolean;pauseQueued?:()=>void;interruptionFailure?:string};
 
 const admissions=new WeakMap<Store,Admission>();
 const activeRuns=new WeakMap<Store,Set<string>>();
@@ -49,7 +49,7 @@ export class Controller {
  private assertAwake(id:string){if(this.suspended.has(id))throw Error('SERVICE_SUSPENDED');}
  private assertProgress(id:string){const roadmaps=new RoadmapStore(this.store,true),binding=roadmaps.binding(id);if(binding)assertProgression(roadmaps.get(binding.roadmapId),binding);}
  private restartables=new Map<string,{attempt:RestartableAttempt;signal:AbortSignal;row:CallRow;release?:()=>void}>();
- constructor(readonly store:Store,readonly adapter:DurableAdapter,readonly fault:Fault=()=>{},private terminalCheckpoint?:(prepared:Prepared)=>Promise<(()=>void)|undefined>){let admission=admissions.get(store);if(!admission){admission=new Admission(store);admissions.set(store,admission);}this.admission=admission;if(!activeRuns.has(store))activeRuns.set(store,new Set());}
+ constructor(readonly store:Store,readonly adapter:DurableAdapter,readonly fault:Fault=()=>{},private terminalCheckpoint?:(prepared:Prepared)=>Promise<(()=>void)|void>){let admission=admissions.get(store);if(!admission){admission=new Admission(store);admissions.set(store,admission);}this.admission=admission;if(!activeRuns.has(store))activeRuns.set(store,new Set());}
  async propose(input:Omit<Snapshot,'project'|'workspace'|'apiVersion'|'limits'>&{workspace:string;limits?:Partial<Snapshot['limits']>},parent:string|null=null):Promise<string>{
   validateSource(input.source);canonical(input.args);const workspace=await realpath(input.workspace);
    if(stripMeta(input.source)!==input.source){const {lintWorkflow}=await import('../library/lint');const lint=lintWorkflow(input.source,undefined,loadWorkflows(this.store,object(input.policy)));if(!lint.ok)throw Error('WORKFLOW_LINT: '+JSON.stringify(lint.diagnostics));}
@@ -97,6 +97,7 @@ export class Controller {
   this.fault('before-result');const ref=await this.store.artifact(row.run_id,value);this.fault('after-result-artifact');
   // Capture terminal writer contents and publish with settlement.
   const checkpoint=await this.terminalCheckpoint?.(this.prepared(row));
+  const failure=interruptionUnconfirmed?'INTERRUPTION_UNCONFIRMED: '+NATIVE_INPUT_HISTORY_UNAVAILABLE+'; old session may still affect the shared workspace':undefined;
   this.store.transaction(()=>{
    this.assertAwake(row.run_id);
    const current=this.current(row.run_id,row.ordinal,row.attempt_id,row.owner_epoch);
@@ -107,8 +108,12 @@ export class Controller {
    this.store.db.query('INSERT OR REPLACE INTO attempt_results VALUES(?,?,?,?)').run(row.attempt_id,row.run_id,ref.hash,ref.bytes);
    this.store.event(row.run_id,'AttemptSettled',{ordinal:row.ordinal,attemptId:row.attempt_id,...ref});
    recordVerification(this.store,row.run_id,value,'agent-'+row.ordinal);
-  });this.adapter.releaseTranscript?.(row.session_id);this.fault('after-result');
-  if(interruptionUnconfirmed)throw Error('INTERRUPTION_UNCONFIRMED: '+NATIVE_INPUT_HISTORY_UNAVAILABLE+'; old session may still affect the shared workspace');
+   // An unreleased blob alone would be replayed as an ordinary result after a crash.
+   if(failure){this.store.db.query("UPDATE runs SET state='failed' WHERE id=?").run(row.run_id);this.store.event(row.run_id,'RunSettled',{state:'failed',error:failure});}
+  });
+  const control=this.controls.get(row.run_id);if(failure&&control)control.interruptionFailure=failure;
+  this.adapter.releaseTranscript?.(row.session_id);this.fault('after-result');
+  if(failure)throw Error(failure);
   return value;
  }
  async execute(id:string,expectedIdentity:string,baseline:JSONValue):Promise<RunResult>{
@@ -148,7 +153,7 @@ export class Controller {
    else {if(outcome(value.value).ok!==(value.status==='completed'))throw Error('RECONCILIATION_CONTRADICTION');if(control.pause)await this.persistResult(row,value.value);if(value.value.ok||value.value.error.outcomeCertainty!=='unknown')this.admission.confirmTerminal(row.attempt_id);}
    reconciled.set(row.ordinal,value);
   }}catch(error){const unknown=this.suspended.has(id)?false:await recoveryLedger.cleanup();this.controls.delete(id);activeRuns.get(this.store)?.delete(id);if(this.suspended.has(id))throw error;this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run('failed',id);this.store.event(id,'ReconciliationBlocked',{message:String(error)+(unknown?'; interruption unconfirmed: old session may still be active':'')});});throw error;}
-  const assertAdmission=()=>{this.store.assertOwner();if(this.store.assertOwner().epoch!==epoch)throw Error('STALE_OWNER');if(control.stop||abort.signal.aborted)throw Error('CONTROLLER_STOPPED');};
+  const assertAdmission=()=>{this.store.assertOwner();if(this.store.assertOwner().epoch!==epoch)throw Error('STALE_OWNER');if(control.interruptionFailure)throw Error(control.interruptionFailure);if(control.stop||abort.signal.aborted)throw Error('CONTROLLER_STOPPED');};
   const assertProgress=()=>this.assertProgress(id);
   const gateError=progressionError;
   // A progression rejection pauses new work; already-dispatched effects must settle first.
@@ -232,7 +237,7 @@ export class Controller {
    this.fault('after-attempt-bound');
    return {result:managed.result,interrupt:async()=>{
     const answer=await managed.interrupt();if(answer==='confirmed')releaseSlot?.();
-    this.store.transaction(()=>{const current=this.store.call(id,ordinal);if(!current)throw Error('STALE_ATTEMPT');this.current(id,ordinal,current.attempt_id,epoch);this.store.db.query('UPDATE host_calls SET state=? WHERE run_id=? AND ordinal=?').run(answer==='confirmed'?'cancelled':'unknown',id,ordinal);this.store.event(id,'ControlSettled',{ordinal,answer});});return answer;
+    let released:string|undefined;this.store.transaction(()=>{const current=this.store.call(id,ordinal);if(!current)throw Error('STALE_ATTEMPT');this.current(id,ordinal,current.attempt_id,epoch);if(current.blob)return;this.store.db.query('UPDATE host_calls SET state=? WHERE run_id=? AND ordinal=?').run(answer==='confirmed'?'cancelled':'unknown',id,ordinal);this.store.event(id,'ControlSettled',{ordinal,answer});if(answer==='confirmed')released=current.session_id;});if(released)this.adapter.releaseTranscript?.(released);return answer;
    }};
   }};
   let result:RunResult;
@@ -266,10 +271,11 @@ export class Controller {
   this.assertAwake(id);
   const unreconciled=this.store.calls(id).some(r=>!r.blob&&!['cancelled',...(control.pause?['prepared']:[])].includes(r.state)&&!(control.pause&&pendingLimitWaits(this.store,id).some(w=>w.attemptId===r.attempt_id)));
   if(result.state==='succeeded'&&(this.store.calls(id).length!==result.trace.filter(e=>e.type==='call').length||activityCursor<historicalActivity.length||releaseCursor<releaseOrder.length)){result.state='failed';result.error='REPLAY_DIVERGED: ordinal '+(releaseOrder[releaseCursor]??result.trace.filter(e=>e.type==='call').length+1)+' recorded prefix was not consumed';}
-  const state=result.error?.includes('REPLAY_DIVERGED')?'failed':control.stop&&!unreconciled?'stopped':control.pause&&!unreconciled?'paused':result.state==='succeeded'?'succeeded':'failed';
+  if(control.interruptionFailure){result.state='failed';result.error=control.interruptionFailure;}
+  const state=control.interruptionFailure||result.error?.includes('REPLAY_DIVERGED')?'failed':control.stop&&!unreconciled?'stopped':control.pause&&!unreconciled?'paused':result.state==='succeeded'?'succeeded':'failed';
   // Success freezes delivery before settlement; use result finalization as its report endpoint.
   if(state==='succeeded')await this.prepareDelivery(id,result.value??null,'succeeded',this.store.retentionClock());
-  this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run(state,id);this.store.event(id,'RunSettled',{state,error:result.error??null});});
+  if(!control.interruptionFailure)this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run(state,id);this.store.event(id,'RunSettled',{state,error:result.error??null});});
   scheduleRunDigest(this.store,id);
   return {...result,state:state==='paused'||state==='stopped'?'failed':state as RunResult['state']};
  }
@@ -286,8 +292,8 @@ export class Controller {
   });
  }
  restartConfirmation(id:string,ordinal:number):string{const row=this.store.call(id,ordinal);if(!row)throw Error('CALL_NOT_FOUND');return hash({runId:id,ordinal,attemptId:row.attempt_id,warning:'effects-may-repeat'});}
- pause(id:string):void{const control=this.controls.get(id);if(!control)throw Error('RUN_NOT_ACTIVE');this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run('pausing',id);this.store.event(id,'ControlRequested',{action:'pause'});});control.pause=true;if(this.workflowAdmissions.get(id)==='queued')control.pauseQueued?.();}
- stop(id:string):void{const control=this.controls.get(id);if(!control)throw Error('RUN_NOT_ACTIVE');this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run('stopping',id);this.store.event(id,'ControlRequested',{action:'stop'});});control.stop=true;control.abort.abort();}
+ pause(id:string):void{const control=this.controls.get(id);if(!control||control.interruptionFailure)throw Error('RUN_NOT_ACTIVE');this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run('pausing',id);this.store.event(id,'ControlRequested',{action:'pause'});});control.pause=true;if(this.workflowAdmissions.get(id)==='queued')control.pauseQueued?.();}
+ stop(id:string):void{const control=this.controls.get(id);if(!control||control.interruptionFailure)throw Error('RUN_NOT_ACTIVE');this.store.transaction(()=>{this.store.db.query('UPDATE runs SET state=? WHERE id=?').run('stopping',id);this.store.event(id,'ControlRequested',{action:'stop'});});control.stop=true;control.abort.abort();}
  async relaunch(id:string):Promise<string>{const old=this.store.get(id);if(!['stopped','failed'].includes(old.state))throw Error('RELAUNCH_REQUIRES_CONFIRMED_TERMINAL');const snapshot=parseJSON(old.snapshot) as unknown as Snapshot;const {project:_p,apiVersion:_a,...input}=snapshot;return this.propose(input,id);}
  /** Leads must not read a tolerated agent failure as a finished job, so failures head the completion. */
  private async agentFailureNotice(id:string){

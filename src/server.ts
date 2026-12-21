@@ -7,6 +7,8 @@ import {launchPresentation} from './control/display';
 import {installOwnershipBoundary} from './host/ownership';import {installDurableAdapter,proposeNativeRun} from './host/durable';import {nativeDelivery} from './host/delivery';import {RunSessions} from './host/run-session';import {installRelay} from './host/relay';import {invokingWorkspace} from './workspaces/invoking';import {dispatchControl,type ControlRequest} from './cli/commands';import {object,canonical,type JSONValue} from './contracts/json';import type {Rule} from './host/policy';
 import {ClientAuthorization} from './control/authorization';
 import {controlAdapter} from './control/native';
+import {Transcripts} from './host/transcript';
+import {terminalRunStates} from './control/run-states';
 import {installLibrary,libraryAction} from './library/native';
 import {runNative} from './host/run';
 import {viewSnapshot} from './control/snapshot';
@@ -60,15 +62,18 @@ function generation(ownership:ProjectOwner,hosts:LiveHosts,ctx:Context):SharedSe
  const store=ownership.store,route=projectRoute<Endpoint>(store.root),previous=owners.get(store.root);
  if(previous?.service.store===store)return previous;
  const workspace=(id?:string)=>id?object(JSON.parse(store.get(id).snapshot)).workspace as string:undefined;
+ // Same-attempt continuation can outlive an adapter, but not this service generation.
+ const transcripts=new Transcripts();
  const service:ControlService=new ControlService(store,{
   async propose(controller,input,invoking){const r=object(input);if(typeof r.source!=='string'||typeof r.origin!=='string'||!Array.isArray(r.rules)||!r.models||typeof r.models!=='object')throw Error('PROPOSAL_INPUT');const proposal=await proposeNativeRun(hosts.select(undefined,invoking),controller,{limitWaits:r.limitWaits as number|undefined,limitHorizonMs:r.limitHorizonMs as number|undefined,stallMs:r.stallMs as number|undefined,budget:r.budget as number|undefined,workflows:r.workflows as {name:string;source:string}[]|undefined,argsPresent:r.argsPresent!==false,...(typeof r.resumeFromRunId==='string'?{resumeFromRunId:r.resumeFromRunId}:{}),...(typeof r.title==='string'?{title:r.title}:{}),...(typeof r.workspace==='string'?{workspace:r.workspace}:{}),inheritOriginPermissions:r.inheritOriginPermissions===true,source:r.source,args:(r.args??null) as JSONValue,origin:r.origin,rules:r.rules as Rule[],models:r.models as Record<string,string>,agents:r.agents as Record<string,string>|undefined,roles:r.roles as Record<string,{base:'reader'|'writer'}>|undefined,prompts:r.prompts as Record<string,string[]>|undefined});return {...proposal,baseline:proposal.baseline};},
-  adapter:async(id,autoResume)=>{const host=hosts.select(workspace(id));const parent=await runs.prepare(id);return Object.assign(controlAdapter(host,await installDurableAdapter(host,store,id,autoResume,parent,parent?runs.placedDirectory(id):undefined)),{host});},delivery:(_origin,id)=>runs.delivery(id!),settled:id=>runs.settled(id),hostFor:id=>hosts.select(workspace(id)),baseline:async workspace=>(await invokingWorkspace(workspace,workspace,undefined)).baseline,
+  adapter:async(id,autoResume)=>{const host=hosts.select(workspace(id));const parent=await runs.prepare(id);return Object.assign(controlAdapter(host,await installDurableAdapter(host,store,id,autoResume,parent,parent?runs.placedDirectory(id):undefined,transcripts)),{host});},
+  delivery:(_origin,id)=>runs.delivery(id!),settled:id=>{if(terminalRunStates.has(store.head(id).state))for(const call of store.calls(id))transcripts.forget(call.session_id);runs.settled(id);},hostFor:id=>hosts.select(workspace(id)),baseline:async workspace=>(await invokingWorkspace(workspace,workspace,undefined)).baseline,
  });
  const runs:RunSessions=new RunSessions(store,{host:id=>hosts.select(workspace(id)),title:id=>service.title(id)??'Workflow',active:id=>service.isActive(id),stop:id=>{service.stop(id);},legacy:id=>nativeDelivery(hosts.select(workspace(id)),String(store.head(id).origin),store)});
  const pin=ownership.retain();
  const dispatch=endpoint(service);
  const forget=()=>{route.clear(dispatch);if(owners.get(store.root)===shared)owners.delete(store.root);};
- const close=async()=>{forget();runs.closing();service.suspend();runs.abort();try{await service.close();}finally{runs.detach();}};
+ const close=async()=>{forget();runs.closing();service.suspend();runs.abort();try{await service.close();}finally{transcripts.clear();runs.detach();}};
  const shared:SharedService={service,hosts,runs,endpoint:dispatch,close:()=>pin.disposeIfLast(close)};owners.set(store.root,shared);
  shared.ready=(async()=>{
   try{
@@ -78,7 +83,7 @@ function generation(ownership:ProjectOwner,hosts:LiveHosts,ctx:Context):SharedSe
    await service.reconnect({background:true,reconcileRoadmaps:true});service.regenerateDigests();
    service.startRetention();service.startCatalogMigration();
    ownership.retirement({prepare:()=>route.prepare(),active:()=>service.activeRuns(),retire:async()=>{
-    forget();runs.closing();service.suspend();runs.abort();try{await service.retire();}finally{runs.detach();await pin.dispose(close);}
+    forget();runs.closing();service.suspend();runs.abort();try{await service.retire();}finally{transcripts.clear();runs.detach();await pin.dispose(close);}
    }});
    route.publish(dispatch);
   }catch(error){try{await ownership.failInitialization(close);}finally{pin.release();}throw error;}

@@ -6,7 +6,7 @@ import {scheduleRunDigest,existingDigests} from '../storage/digests';
 import {storedVerification} from '../storage/verification';
 import {storedProblems} from '../storage/problems';
 import {Store,hash,capacityError} from '../storage/store';
-import {Controller,type Snapshot,type DurableAdapter,type Delivery} from '../supervisor/controller';
+import {Controller,type Snapshot,type DurableAdapter,type Delivery,type Prepared} from '../supervisor/controller';
 import {parseJSON,type JSONValue,canonical,object} from '../contracts/json';
 import {publicInspection,boundInspections,type InspectableAdapter,type PublicInspection} from './inspection';
 import {settleStop} from '../supervisor/stop';
@@ -170,7 +170,8 @@ private binding=new Map<string,Context>();
    // Controller admission rechecks progression after reconciling any owned active sessions.
    const binding=this.deps.hostFor?.(id);if(binding)this.binding.set(id,binding);
    try{adapter=await this.deps.adapter(id,this.restarting.has(id));}finally{this.binding.delete(id);}this.adapters.set(id,adapter);
-   const controller=new Controller(this.store,adapter);this.controllers.set(id,controller);
+   const inspect=adapter.inspect?.bind(adapter);
+   const controller=new Controller(this.store,adapter,undefined,inspect&&adapter.releaseTranscript?async p=>{const warning=await this.observeInspection(p,inspect,true);if(warning)this.setInspectionWarning(id,warning);}:undefined);this.controllers.set(id,controller);
    if(this.shutting||this.migrating.has(id)){adapter.suspend?.();return;}
    if(this.stopRequested(id)){await settleStop(this.store,adapter,id);return;}
    const execution=controller.execute(id,row.identity,snapshot.baseline);if(this.desired.get(id)==='pause'){await Promise.resolve();controller.pause(id);}
@@ -182,25 +183,35 @@ private binding=new Map<string,Context>();
  }
  async refreshInspection(id:string):Promise<PublicInspection[]>{if(archivedRun(this.store,id))return [];return this.store.withRetentionRead(()=>this.refreshInspectionDetails(id));}
  private async refreshInspectionDetails(id:string):Promise<PublicInspection[]>{
-  this.store.assertOwner();let warning:string|undefined;const adapter=inspectionExpiredAt(this.store,id)===null?this.adapters.get(id):undefined;
+  this.store.assertOwner();let warning:string|undefined,skippedSettled=false;const adapter=inspectionExpiredAt(this.store,id)===null?this.adapters.get(id):undefined;
   if(adapter?.inspect)for(const call of this.store.calls(id)){
    if(!['dispatching','settled','unknown'].includes(call.state))continue;
+   // Settlement captured the bounded inspection before releasing the native transcript.
+   if(call.blob&&adapter.releaseTranscript){skippedSettled=true;continue;}
    const prepared={runId:id,ordinal:call.ordinal,attemptId:call.attempt_id,sessionId:call.session_id,inputId:call.input_id,epoch:call.owner_epoch,spec:parseJSON(call.spec) as never};
-   try{const observed=publicInspection(prepared,await adapter.inspect(prepared)),payload=canonical(observed);this.store.transaction(()=>{if(inspectionExpiredAt(this.store,id)!==null)return;const current=this.store.call(id,call.ordinal);if(current?.attempt_id!==call.attempt_id)throw Error('STALE_INSPECTION');
-    // A legacy ordinal payload can be unique. Preserve it before replacing its pointer.
-    if(this.store.db.query("SELECT 1 FROM native_inspection i JOIN native_attempt_details d ON i.run_id=d.run_id AND i.attempt_id=d.attempt_id WHERE i.run_id=? AND i.ordinal=? AND i.payload!='{}' AND i.payload!=d.payload").get(id,call.ordinal))throw Error('INSPECTION_LEGACY_CONFLICT');
-    this.store.db.query("INSERT OR IGNORE INTO native_attempt_details SELECT run_id,attempt_id,payload FROM native_inspection WHERE run_id=? AND ordinal=? AND payload!='{}'").run(id,call.ordinal);
-    this.store.db.query('INSERT INTO native_attempt_details VALUES(?,?,?) ON CONFLICT(run_id,attempt_id) DO UPDATE SET payload=excluded.payload').run(id,call.attempt_id,payload);
-    this.store.db.query("INSERT INTO native_inspection VALUES(?,?,?,'{}') ON CONFLICT(run_id,ordinal) DO UPDATE SET attempt_id=excluded.attempt_id,payload='{}'").run(id,call.ordinal,call.attempt_id);
-   });}catch(error){
-    // Fatal/ownership failures must never be downgraded into presentation warnings.
-    if(!capacityError(error)&&((error as {code?:string})?.code?.startsWith('SQLITE')||/OWNER|HISTORY_CORRUPT/.test(String(error))))throw error;
-    try{this.store.assertOwner();}catch(ownerError){if(capacityError(error)&&String(ownerError).includes('OWNER_UNAVAILABLE'))throw error;throw ownerError;}warning=capacityError(error)?'INSPECTION_CAPACITY: last successful inspection retained; increase projectCapacityBytes or free disk space.':'INSPECTION_UNAVAILABLE: last successful inspection retained.';
-   }
+   warning=await this.observeInspection(prepared,adapter.inspect.bind(adapter))??warning;
   }
-  if(warning){if(this.inspectionWarnings.size>=256)this.inspectionWarnings.delete(this.inspectionWarnings.keys().next().value!);this.inspectionWarnings.set(id,warning);}else this.inspectionWarnings.delete(id);
+  warning??=skippedSettled?this.inspectionWarnings.get(id):undefined;
+  this.setInspectionWarning(id,warning);
   const rows=this.store.db.query("SELECT CASE WHEN i.payload='{}' THEN d.payload ELSE i.payload END AS payload FROM native_inspection i LEFT JOIN native_attempt_details d ON d.run_id=i.run_id AND d.attempt_id=i.attempt_id WHERE i.run_id=? ORDER BY i.ordinal").all(id) as {payload:string|null}[];
   return boundInspections(rows.filter(row=>row.payload).map(row=>({...parseJSON(row.payload!) as unknown as PublicInspection,...(warning?{warning}:{})})));
+ }
+ private setInspectionWarning(id:string,warning:string|undefined){
+  if(warning){if(this.inspectionWarnings.size>=256)this.inspectionWarnings.delete(this.inspectionWarnings.keys().next().value!);this.inspectionWarnings.set(id,warning);}else this.inspectionWarnings.delete(id);
+ }
+ private async observeInspection(p:Prepared,inspect:NonNullable<InspectableAdapter['inspect']>,settling=false){
+  const id=p.runId;if(inspectionExpiredAt(this.store,id)!==null)return;
+  try{const observed=publicInspection(p,await inspect(p,settling)),payload=canonical(observed);this.store.transaction(()=>{if(inspectionExpiredAt(this.store,id)!==null)return;const current=this.store.call(id,p.ordinal);if(current?.attempt_id!==p.attemptId)throw Error('STALE_INSPECTION');if(current.blob&&!settling&&this.adapters.get(id)?.releaseTranscript)return;
+   // A legacy ordinal payload can be unique. Preserve it before replacing its pointer.
+   if(this.store.db.query("SELECT 1 FROM native_inspection i JOIN native_attempt_details d ON i.run_id=d.run_id AND i.attempt_id=d.attempt_id WHERE i.run_id=? AND i.ordinal=? AND i.payload!='{}' AND i.payload!=d.payload").get(id,p.ordinal))throw Error('INSPECTION_LEGACY_CONFLICT');
+   this.store.db.query("INSERT OR IGNORE INTO native_attempt_details SELECT run_id,attempt_id,payload FROM native_inspection WHERE run_id=? AND ordinal=? AND payload!='{}'").run(id,p.ordinal);
+   this.store.db.query('INSERT INTO native_attempt_details VALUES(?,?,?) ON CONFLICT(run_id,attempt_id) DO UPDATE SET payload=excluded.payload').run(id,p.attemptId,payload);
+   this.store.db.query("INSERT INTO native_inspection VALUES(?,?,?,'{}') ON CONFLICT(run_id,ordinal) DO UPDATE SET attempt_id=excluded.attempt_id,payload='{}'").run(id,p.ordinal,p.attemptId);
+  });}catch(error){
+   // Fatal/ownership failures must never be downgraded into presentation warnings.
+   if(!capacityError(error)&&((error as {code?:string})?.code?.startsWith('SQLITE')||/OWNER|HISTORY_CORRUPT/.test(String(error))))throw error;
+   try{this.store.assertOwner();}catch(ownerError){if(capacityError(error)&&String(ownerError).includes('OWNER_UNAVAILABLE'))throw error;throw ownerError;}return capacityError(error)?'INSPECTION_CAPACITY: last successful inspection retained; increase projectCapacityBytes or free disk space.':'INSPECTION_UNAVAILABLE: last successful inspection retained.';
+  }
  }
  resolve(id?:string){if(id)return this.revision(id).proposal_id;const runs=this.runs().filter(r=>!['succeeded','failed','stopped','superseded'].includes(r.state));if(runs.length!==1)throw Error('RUN_ID_REQUIRED');return runs[0].physicalId;}
  /** Latest attempt of every workflow, from the run-header index: never loads a run snapshot. */

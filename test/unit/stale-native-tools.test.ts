@@ -166,6 +166,32 @@ test('transcript fast path returns the native array from a single read; compacti
  native=[completeCut,user()];await expect(read()).rejects.toThrow(lostHistory);
 });
 
+test('released transcript cannot be restored by an in-flight or queued read',async()=>{
+ const transcripts=new Transcripts();let finish!:(messages:unknown[])=>void,reads=0;
+ const ctx={session:{context:async()=>++reads===1?new Promise(resolve=>{finish=resolve;}):[completeCut,answer]}} as never;
+ transcripts.track('child');const first=transcripts.read(ctx,'child'),second=transcripts.read(ctx,'child');
+ const rejected=second.catch(error=>error);
+ transcripts.forget('child');transcripts.track('child');finish([user(),runningCut]);
+ const fresh:unknown[]=await first;expect(fresh).toEqual([user(),runningCut]);expect(String(await rejected)).toContain(lostHistory);
+ await expect(transcripts.read(ctx,'child')).rejects.toThrow(lostHistory);
+});
+
+for(const first of ['tool','settlement'] as const)test('overlapping '+first+' and transcript reads keep a witnessed cut',async()=>{
+ const f=toolAuthority(null),p=f.binding.prepared;Object.assign(p.spec,{prompt:'task'});
+ f.adapter.bind=async()=>f.binding;f.adapter.observations=new Map();f.adapter.ctx.permission={list:async()=>[]};
+ f.messages.splice(1,0,runningCut);await f.adapter.inspect(p);
+ let reads=0,release!:()=>void,entered!:()=>void;const fetching=new Promise<void>(resolve=>{entered=resolve;});
+ f.adapter.ctx.session.context=async()=>{if(++reads===1){entered();await new Promise<void>(resolve=>{release=resolve;});}return [completeCut,f.active];};
+ const operations={tool:()=>f.call(),settlement:()=>f.adapter.inspect(p)};
+ const older=operations[first]();await fetching;
+ const newer=operations[first==='tool'?'settlement':'tool']();
+ await Bun.sleep(0);const concurrentReads=reads;release();
+ const [tool,settlement]=await Promise.all(first==='tool'?[older,newer]:[newer,older]);
+ expect(concurrentReads).toBe(1);expect(reads).toBe(2);expect(tool).toBe(f.binding);expect(settlement.value).toBeUndefined();
+ f.adapter.ctx.session.context=async()=>[completeCut,answer,{...idle(),time:{created:20}}];f.session.outcome='succeeded';f.session.time.idle=20;
+ expect(await f.adapter.attempt(f.binding).result).toEqual({ok:true,output:'done',usage:null});
+});
+
 test('witnessed compaction authorizes the next tool and settles the exact schema result',async()=>{
  const f=toolAuthority(null),p=f.binding.prepared;
  Object.assign(p.spec,{prompt:'task',outputSchema:{type:'object',required:['answer'],properties:{answer:{type:'number'}}}});

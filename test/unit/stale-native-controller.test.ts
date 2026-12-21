@@ -23,7 +23,7 @@ test('cold compaction stores its own uncertain error even when interruption is u
   controller.approve(id,store.get(id).identity);const result=await controller.execute(id,store.get(id).identity,null),row=store.calls(id)[0]!;
   expect(creates).toBe(1);expect(store.get(id).attempts).toBe(1);expect(released).toBe(row.session_id);
   expect(await store.readArtifact({hash:row.blob!,bytes:row.bytes!})).toMatchObject({ok:false,error:{code:'NATIVE_INPUT_HISTORY_UNAVAILABLE',retryable:false,outcomeCertainty:'unknown'}});
-  expect(result.state).toBe('failed');
+  expect(result.state).toBe('failed');expect(store.head(id).state).toBe('failed');expect(row.release_seq).toBeNull();
  }finally{store.close();await rm(root,{recursive:true,force:true});}
 },15000);
 for(const parallel of [false,true])for(const scenario of ['complete-mismatch','complete-missing','contradictory'] as const)test('live native terminal controller '+scenario+' '+(parallel?'parallel':'direct'),async()=>{
