@@ -67,16 +67,21 @@ const requirement='Show the approved greeting';
 const row=(name:string,...fileAreas:string[])=>({name,fileAreas,isFoundation:false,notes:`Implement ${name}`});
 const plan={baseSha:'a'.repeat(40),smallestPath:'Show one greeting',reuses:['existing view'],newModulesOrState:[],exclusions:['No themes; use defaults'],
  acceptanceCriteria:[{requirement,specRef:'docs/prd.md:3'}],modules:[row('app','src/app')],estimate:{application:1,test:0,generated:0}};
-async function runCatalog(name:string,args:Record<string,unknown>,outputs:(label:string)=>unknown=()=>undefined,budget?:number){
+async function runCatalog(name:string,args:Record<string,unknown>,outputs:(label:string)=>unknown=()=>undefined,budget?:number,
+ {children={},spendAt}:{children?:Record<string,string>;spendAt?:string}={}){
  const load=(name:string)=>readFile(new URL('../../workflows/catalog/'+name+'.js',import.meta.url),'utf8');
- const source=await load(name),workflows=await Promise.all(['prd-decompose','deep-code-review'].map(async name=>({name,source:await load(name)})));
+ const source=await load(name),workflows=await Promise.all([...new Set(['prd-decompose','deep-code-review',...Object.keys(children)])]
+  .map(async name=>({name,source:children[name]??await load(name)})));
  const labels:string[]=[],prompts:Record<string,string>={},roles:Record<string,string>={};
  const adapter=new FakeAdapter(async spec=>{labels.push(spec.label);prompts[spec.label]=spec.prompt;roles[spec.label]=spec.role;
   const fallback=spec.label.startsWith('build:')?{status:'done',summary:'built',decisionsNeeded:[]}:spec.outputSchema===undefined?'fixture':minimalValue(spec.outputSchema);
-  return {ok:true,output:outputs(spec.label)??fallback,usage:null};});
+  const output=outputs(spec.label);
+  const usage=spec.label===spendAt&&budget?{inputTokens:budget}:null;
+  return output===null?{ok:false,error:{code:'FIXTURE_UNAVAILABLE',message:'Unavailable',retryable:false,outcomeCertainty:'known_terminal'},usage}
+   :{ok:true,output:output??fallback,usage};});
  const root=await mkdtemp(join(tmpdir(),'uc-ff-review-')),store=await Store.open(root,join(root,'data'));store.acquire();
  try{const controller=new Controller(store,{create:(p,s)=>adapter.create(p.spec,p.attemptId,s),async reconcile(){return {status:'unknown'};}});
-  const id=await controller.propose({source,args:JSON.parse(JSON.stringify(args)),workspace:root,origin:'ff',policy:{workflows},models:{},baseline:null,...(budget?{budget}:{})});controller.approve(id,store.get(id).identity);
+  const id=await controller.propose({source,args:JSON.parse(JSON.stringify(args)),workspace:root,origin:'ff',policy:{workflows,...(budget?{budget}:{})},models:{},baseline:null});controller.approve(id,store.get(id).identity);
   const outcome=await controller.execute(id,store.get(id).identity,null);return {outcome,labels,prompts,roles,value:outcome.value as Record<string,unknown>};
  }finally{store.close();await rm(root,{recursive:true,force:true});}
 }
@@ -136,15 +141,23 @@ test('feature-factory repairs verified owner-local violations only; reports othe
  expect(decisions.find(d=>d.summary==='Defect in src/app/high.ts')).toMatchObject({recommend:'decline',evidence:'src/app/high.ts:10 — empty greeting',blocks:false});
  expect(decisions.some(d=>d.summary.includes('refuted.ts'))).toBe(false);
 },120000);
+const size={head:plan.baseSha,diffHash:'b'.repeat(40),persistenceOrCoordination:'none',rawPathCount:5,rawAdded:13,
+ paths:[{path:'src/app/a.ts',kind:'application',added:8},{path:'fixture.png',kind:'binary',added:0},
+  {path:'test/generated.ts',kind:'generated',added:3},{path:'test/app.ts',kind:'test',added:2},{path:'LICENSE',kind:'application',added:0}]};
 test('feature-factory measures size by default; an overrun never fails a verified run',async()=>{
- const run=await runCatalog('feature-factory',{stage:'build',approvedPlan:plan,review:'none'},label=>label==='size-receipt'?{
-  head:plan.baseSha,diffHash:'b'.repeat(40),persistenceOrCoordination:'none',paths:[{path:'src/app/a.ts',kind:'application',added:8},{path:'fixture.png',kind:'binary',added:0},
-   {path:'test/generated.ts',kind:'generated',added:3},{path:'test/app.ts',kind:'test',added:2},{path:'LICENSE',kind:'unclassified',added:1}],
- }:undefined);
+ const run=await runCatalog('feature-factory',{stage:'build',approvedPlan:plan,review:'none'},label=>label==='size-receipt'?size:undefined);
  expect(run.outcome.state,String(run.outcome.error)).toBe('succeeded');expect(run.value.status).toBe('complete');expect(run.prompts['size-receipt']).toContain('git diff --numstat');
  expect(run.value.sizeReceipt).toEqual({baseSha:plan.baseSha,candidate:{head:plan.baseSha,diffHash:'b'.repeat(40)},
   added:{application:8,test:2,generated:3},estimate:plan.estimate,delta:{application:7,test:2,generated:3},
-  binaryPaths:['fixture.png'],unclassifiedPaths:['LICENSE'],persistenceOrCoordination:'none'});
+  binaryPaths:['fixture.png'],unclassifiedPaths:[],persistenceOrCoordination:'none'});
+});
+test('feature-factory leaves size totals and delta unavailable when classified additions do not cover numstat',async()=>{
+ const unclassified={...size,rawAdded:14,paths:[...size.paths.slice(0,-1),{path:'LICENSE',kind:'unclassified',added:1}]};
+ for(const receipt of [unclassified,{...size,rawPathCount:6},{...size,rawAdded:12}]){
+  const run=await build({sizeReceipt:true,review:'none'},label=>label==='size-receipt'?receipt:undefined);
+  expect(run.value).toMatchObject({status:'complete',sizeReceipt:{candidate:{head:size.head,diffHash:size.diffHash},added:null,delta:null,
+   unclassifiedPaths:receipt===unclassified?['LICENSE']:[]}});
+ }
 });
 test('deep-code-review sends the contract to reviewers and the existing skeptic',async()=>{
  const file='app.ts',verdict={refuted:false,reasoning:'verified',inContract:false,recommend:'replan'};
@@ -155,6 +168,76 @@ test('deep-code-review sends the contract to reviewers and the existing skeptic'
  });
  for(const label of ['review:correctness','verify:app.ts'])expect(run.prompts[label]).toContain(requirement);
  expect(run.value.confirmed).toMatchObject([{file,verdict}]);
+});
+test('deep-code-review reports incomplete coverage when no requested dimension can run',async()=>{
+ for(const dimensions of [[],['unknown']]){
+  const run=await runCatalog('deep-code-review',{dimensions},label=>label==='scope'?{diffCommand:'git diff',files:['app.ts'],summary:'s'}:undefined);
+  expect(run.labels).toEqual(['scope']);
+  expect(run.value).toMatchObject({reviewIncomplete:true,confirmed:[],report:'Review incomplete: no review dimensions selected.'});
+ }
+});
+test('deep-code-review keeps findings when synthesis returns null or cannot start',async()=>{
+ const file='app.ts';
+ const outputs=(label:string)=>label==='scope'?{diffCommand:'git diff',files:[file],summary:'s'}
+  :label==='review:correctness'?{findings:[finding(file)]}:label==='verify:app.ts'?{refuted:false,reasoning:'verified'}:null;
+ for(const exhausted of [false,true]){
+  const run=await runCatalog('deep-code-review',{dimensions:['correctness']},outputs,exhausted?1000:undefined,
+   {spendAt:exhausted?'verify:app.ts':undefined});
+  expect(run.labels.includes('report')).toBe(!exhausted);
+  expect(run.value).toMatchObject({confirmed:[{file}],report:'Report synthesis unavailable. 1 confirmed finding(s); 0 refuted.'});
+ }
+});
+test('feature-factory reports confirmed rows with missing or malformed verdicts as unresolved',async()=>{
+ const valid={refuted:false,reasoning:'verified',inContract:true,recommend:'fix',requirement,fixPaths:['src/app/c.ts']};
+ const malformed=[finding('src/app/a.ts'),{...finding('src/app/b.ts'),verdict:null},
+  {...finding('src/app/c.ts'),verdict:{...valid,refuted:true}},
+  {...finding('src/app/d.ts'),verdict:{...valid,fixPaths:'src/app/d.ts'}},
+  {...finding('src/app/e.ts'),verdict:{...valid,receipt:4}},
+  {...finding('src/app/f.ts'),verdict:{...valid,recommend:'skip'}}];
+ const run=await runCatalog('feature-factory',{stage:'build',approvedPlan:plan,sizeReceipt:false},undefined,undefined,
+  {children:{'deep-code-review':`return ${JSON.stringify({confirmed:malformed})}`}});
+ expect(run.labels).toEqual(['build:app','verify']);
+ expect(run.value).toMatchObject({status:'partial',reviewIncomplete:true,unresolvedFindings:malformed,decisionsNeeded:[]});
+});
+test('feature-factory reports the findings from each unavailable or incomplete repair, not completed repairs',async()=>{
+ const modules=[row('app','src/app'),row('lib','lib'),row('web','web')];
+ const confirmed=modules.flatMap(m=>(m.name==='app'?['a.ts','b.ts']:['a.ts']).map(name=>{
+  const file=m.fileAreas[0]+'/'+name;
+  return {...finding(file),verdict:{refuted:false,reasoning:'verified',inContract:true,recommend:'fix',requirement,fixPaths:[file]}};
+ }));
+ const run=await runCatalog('feature-factory',{stage:'build',approvedPlan:{...plan,modules},review:'final',sizeReceipt:false},
+  label=>label==='repair:app'?null:label==='repair:lib'?{status:'partial',summary:'Could not validate lib',decisionsNeeded:[]}
+   :label==='repair:web'?{status:'done',summary:'Fixed',decisionsNeeded:[]}:undefined,undefined,
+  {children:{'deep-code-review':`return ${JSON.stringify({confirmed})}`}});
+ expect(run.labels.filter(l=>l.startsWith('repair:')).sort()).toEqual(['repair:app','repair:lib','repair:web']);
+ expect(run.value.status).toBe('partial');
+ expect(run.value.decisionsNeeded).toEqual(confirmed.slice(0,3).map(f=>({summary:f.title,recommend:'fix',blocks:true,
+  evidence:`${f.file}:10 — empty greeting; ${f.file.startsWith('lib')?'repair partial: Could not validate lib':'repair unavailable'}`})));
+});
+const sdlcState={goal:'Fixture',plan:['implement','qa'],cursor:0,artifacts:{},paths:{},log:[]};
+test('SDLC records only a complete build and retains evidence for incomplete reports',async()=>{
+ for(const implementation of [{status:'partial',verification:'Tests failed',decisionsNeeded:[request]},
+  {status:'error',error:'No valid approval'},'complete',{path:'src/app'}]){
+  const run=await runCatalog('sdlc-orchestrator',{state:sdlcState,completed:{implement:implementation}},undefined,1000);
+  expect(run.value).toMatchObject({status:'checkpoint',reason:'handoff',stage:'implement',implementation,state:{cursor:0,artifacts:{},paths:{}}});
+  expect(run.labels).toEqual([]);
+ }
+ const complete={status:'complete',verification:'Passed'};
+ const run=await runCatalog('sdlc-orchestrator',{state:sdlcState,completed:{implement:complete}},undefined,undefined,
+  {children:{'acceptance-qa-batch':'return {summary:"QA ran"}'}});
+ expect(run.value).toMatchObject({status:'complete',stagesRun:['implement','qa'],artifacts:{implement:complete,qa:{summary:'QA ran'}}});
+ expect(run.labels).toContain('gate:qa');
+});
+test('SDLC carries build arguments through a spec checkpoint and honors explicit resume overrides',async()=>{
+ const first=await runCatalog('sdlc-orchestrator',{goal:'Fixture',stage:'build',approvedPlan:plan},
+  label=>label==='intake'?{entryStage:'spec',plan:['spec','implement','qa'],flags:{}}:undefined);
+ expect(first.value).toMatchObject({stage:'spec',state:{stage:'build',approvedPlan:plan}});
+ const override={...plan,smallestPath:'A shorter path'};
+ for(const overrides of [{},{stage:'plan',approvedPlan:override}]){
+  const run=await runCatalog('sdlc-orchestrator',{state:first.value.state,completed:{spec:{path:'docs/spec.md'}},...overrides});
+  const expected={stage:'build',approvedPlan:plan,...overrides};
+  expect(run.value).toMatchObject({stage:'implement',runThisNext:{workflow:'feature-factory',args:{prd:'docs/spec.md',...expected}},state:expected});
+ }
 });
 test('SDLC returns implementation planning to the lead without advancing to QA',async()=>{
  const state={goal:'Fixture',plan:['implement','qa'],cursor:0,artifacts:{},paths:{},log:[]};

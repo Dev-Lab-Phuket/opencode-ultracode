@@ -32,7 +32,7 @@
  *   Typically 8-15 agents for a well-documented package.
  *
  * OUTPUT
- *   { package, from, to, status, riskNotes, rounds, remaining, stopReason? }
+ *   { package, from, to, status, riskNotes, rounds, verification, failedCheckHistory, remaining, failedChecks, stopReason? }
  */
 
 export const meta = {
@@ -109,8 +109,9 @@ const VERIFY_SCHEMA = {
     passed: { type: 'boolean' },
     summary: { type: 'string' },
     candidateHash: { type: 'string' },
-    failedChecks: { type: 'array', items: { type: 'object', required: ['command', 'exitCode'],
-      properties: { command: { type: 'string', minLength: 1 }, exitCode: { type: 'integer', not: { const: 0 } } },
+    failedChecks: { type: 'array', items: { type: 'object', required: ['command', 'exitCode', 'outputExcerpt'],
+      properties: { command: { type: 'string', minLength: 1 }, exitCode: { type: 'integer', not: { const: 0 } },
+        outputExcerpt: { type: 'string' } },
     } },
     failures: {
       type: 'array',
@@ -226,6 +227,8 @@ phase('Stabilize')
 
 let rounds = 0
 let verification = null
+let lastFailure = null
+const failedCheckHistory = []
 let previous = null
 let stopReason
 
@@ -235,7 +238,9 @@ while (true) {
      build/typecheck and test suite (reuse the same commands in each round). Scrutinize especially:
      ${(plan.testFocus || []).join('; ') || 'all touched areas'}.
      Do not edit or commit. Cluster failures by root cause — not one entry per failing test.
-     Return failedChecks separately: the exact command and numeric exitCode for every failed check.
+     Set passed to true only if all checks ran and passed. Say what could not run in summary.
+     Return failedChecks separately: the exact command, numeric exitCode, and short outputExcerpt for every failed check.
+     Include no secrets in excerpts.
      On failure, run this Bash snippet from the repository root and return its hash as candidateHash only on success.
 
      set -eo pipefail
@@ -251,20 +256,23 @@ while (true) {
        done
      ) | git hash-object --stdin`,
     { label: `verify:r${rounds + 1}`, phase: 'Stabilize', schema: VERIFY_SCHEMA },
-  )
-  if (!verification || verification.passed) break
+  ).catch(() => null)
+  if (verification?.passed) break
+  if (!verification) { stopReason = 'verifier_unavailable'; break }
 
+  if (lastFailure) failedCheckHistory.push(...(lastFailure.failedChecks || []))
+  lastFailure = verification
   const checks = verification.failedChecks || []
   const failureIds = [...new Set(checks.map(c => JSON.stringify([c.command.trim(), c.exitCode])))].sort()
   const receipt = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(verification.candidateHash) && failureIds.length
     ? JSON.stringify([verification.candidateHash, failureIds]) : null
   if (receipt && receipt === previous) { stopReason = 'no_progress'; break }
   previous = receipt
-  if (!(rounds < maxFixRounds)) break
 
   const failures = verification.failures || []
+  if (!failures.length) { stopReason = 'no_repair_cluster'; break }
+  if (!(rounds < maxFixRounds)) { stopReason = 'repair_round_limit'; break }
   const clusters = failures.slice(0, 3)
-  if (!clusters.length) break
   rounds++
   if (failures.length > 3) log(`Round ${rounds}: fixing top 3 of ${failures.length} clusters`)
   await parallel(clusters.map((f, i) => () =>
@@ -280,7 +288,8 @@ while (true) {
   ))
 }
 
-const green = Boolean(verification && verification.passed)
+const green = verification?.passed === true
+if (green && lastFailure) failedCheckHistory.push(...(lastFailure.failedChecks || []))
 return {
   package: pkg,
   from: impact.currentVersion,
@@ -288,6 +297,10 @@ return {
   status: green ? 'upgraded' : 'unstable',
   riskNotes: plan.riskNotes,
   rounds,
-  remaining: green ? [] : (verification ? verification.failures || [verification.summary] : ['verifier unavailable']),
+  verification: verification?.summary || (rounds ? 'Final recheck unavailable; last failures were not rechecked.' : 'Verifier unavailable.'),
+  failedCheckHistory,
+  failedChecks: green ? [] : (lastFailure?.failedChecks || []).map(check => verification ? check : { ...check, rechecked: false }),
+  remaining: green ? [] : !verification ? ['verifier unavailable']
+    : verification.failures?.length ? verification.failures : ['No repair cluster was available.', verification.summary],
   ...(stopReason ? { stopReason } : {}),
 }

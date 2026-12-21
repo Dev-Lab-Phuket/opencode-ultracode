@@ -40,8 +40,9 @@ const IMPL_SCHEMA = { type: 'object', required: ['status', 'summary', 'decisions
   status: { enum: ['done', 'partial', 'blocked'] }, summary: TEXT, decisionsNeeded: DECISIONS,
 } }
 const VERIFY_SCHEMA = { type: 'object', required: ['passed', 'summary'], properties: { passed: { type: 'boolean' }, summary: TEXT, failures: TEXTS } }
-const RECEIPT_SCHEMA = { type: 'object', required: ['head', 'diffHash', 'paths', 'persistenceOrCoordination'], properties: {
+const RECEIPT_SCHEMA = { type: 'object', required: ['head', 'diffHash', 'rawPathCount', 'rawAdded', 'paths', 'persistenceOrCoordination'], properties: {
   head: SHA, diffHash: { ...TEXT, description: 'Git hash of the measured patch' }, persistenceOrCoordination: TEXT,
+  rawPathCount: { type: 'integer', minimum: 0 }, rawAdded: { type: 'integer', minimum: 0 },
   paths: { type: 'array', items: { type: 'object', required: ['path', 'kind', 'added'], properties: {
     path: TEXT, kind: { enum: [...SIZE_KEYS, 'binary', 'unclassified'] }, added: { type: 'integer', minimum: 0 },
   } } },
@@ -139,33 +140,51 @@ const reviews = reviewMode === 'per-module' ? await parallel(implemented.map(b =
 const authorized = [...criteria(plan), ...(plan.checks || []), plan.smallestPath, ...(plan.exclusions || []),
   ...(plan.reuses || []), ...(plan.newModulesOrState || []), ...plan.modules.map(m => m.notes)].filter(text)
 const fixes = new Map(), unresolvedFindings = []
+const findingEvidence = f => `${f.verdict.receipt?.trim() || `${f.file}:${f.line}`} — ${f.failureScenario}`
 let incompleteReview = false
 for (const entry of reviews) {
   const result = entry?.result
-  if (!result || result.reviewIncomplete) incompleteReview = true
+  if (!result || result.reviewIncomplete || result.unresolved?.length) incompleteReview = true
   unresolvedFindings.push(...(result?.unresolved || []))
   for (const finding of result?.confirmed || []) {
-    const owner = entry.rows.find(b => owns(b.module, finding.file))?.module
     const v = finding.verdict
+    if (!object(v) || v.refuted !== false || typeof v.reasoning !== 'string' || typeof v.inContract !== 'boolean' ||
+        !['fix', 'decline', 'replan'].includes(v.recommend) || (v.requirement !== undefined && typeof v.requirement !== 'string') ||
+        (v.fixPaths !== undefined && (!Array.isArray(v.fixPaths) || !v.fixPaths.every(p => typeof p === 'string'))) ||
+        (v.receipt !== undefined && typeof v.receipt !== 'string') ||
+        (v.adjustedSeverity !== undefined && !['critical', 'high', 'medium', 'low'].includes(v.adjustedSeverity))) {
+      unresolvedFindings.push(finding)
+      incompleteReview = true
+      continue
+    }
+    const owner = entry.rows.find(b => owns(b.module, finding.file))?.module
     if (owner && v.inContract && v.recommend === 'fix' && authorized.includes(v.requirement) &&
         v.fixPaths?.length && v.fixPaths.every(p => owns(owner, p))) {
       fixes.set(owner, [...(fixes.get(owner) || []), finding])
     } else {
       decisions.push({ summary: finding.title,
-        evidence: `${v.receipt?.trim() || `${finding.file}:${finding.line}`} — ${finding.failureScenario}`,
+        evidence: findingEvidence(finding),
         recommend: v.recommend === 'fix' && (!owner || v.inContract) ? 'replan' : v.recommend, blocks: v.inContract })
     }
   }
 }
 
 phase('Stabilize')
-const repairs = await parallel([...fixes].map(([owner, findings]) => () => agent(
+const repairJobs = [...fixes]
+const repairs = await parallel(repairJobs.map(([owner, findings]) => () => agent(
   `Repair only these verified violations in ${owner.name}: ${JSON.stringify(findings)}.
    Make the smallest fix within ${owner.fileAreas.join(', ')} without committing. ${guard}
    Run narrow checks; return status, summary, and decisionsNeeded (empty if none).`,
   { label: `repair:${owner.name}`, phase: 'Stabilize', schema: IMPL_SCHEMA },
 )))
-decisions.push(...repairs.flatMap(r => r?.decisionsNeeded || []))
+repairs.forEach((repair, i) => {
+  decisions.push(...(repair?.decisionsNeeded || []))
+  if (repair?.status === 'done') return
+  const reason = repair ? `repair ${repair.status}: ${repair.summary}` : 'repair unavailable'
+  for (const finding of repairJobs[i][1]) {
+    decisions.push({ summary: finding.title, evidence: `${findingEvidence(finding)}; ${reason}`, recommend: 'fix', blocks: true })
+  }
+})
 const hasBudget = () => !budget.total || budget.remaining() > 0
 const verification = hasBudget() ? await agent(
   `Verification only; do not fix anything. Run the approved acceptance checks and the repository build/typecheck and test suite.
@@ -179,13 +198,17 @@ if (measure) {
     `Read-only size measurement. Run git rev-parse HEAD, then git diff --numstat --no-renames -z ${baseSha} -- to include
      committed, staged and unstaged changes relative to the base. List untracked non-ignored paths with git ls-files
      --others --exclude-standard -z and count them using git diff --no-index --numstat -z -- /dev/null <path>.
+     Before classification, report rawPathCount (all numstat rows) and rawAdded (total numstat additions, binaries count as zero).
      Report numstat additions by path: binary (-/-, added 0), or classify by repository conventions (generated, then test,
      then application, else unclassified). Hash the corresponding binary patch including untracked files with git hash-object
      --stdin for diffHash. Report any new persistence or coordination, or 'none'. Do not invent unavailable measurements.`,
     { label: 'size-receipt', phase: 'Stabilize', agentType: 'reader', schema: RECEIPT_SCHEMA },
   ) : null
   const measured = sha(receipt?.head) && sha(receipt?.diffHash) ? receipt : null
-  const added = measured && Object.fromEntries(SIZE_KEYS.map(k => [k, measured.paths.filter(p => p.kind === k).reduce((n, p) => n + p.added, 0)]))
+  const totals = measured && Object.fromEntries(SIZE_KEYS.map(k => [k, measured.paths.filter(p => p.kind === k).reduce((n, p) => n + p.added, 0)]))
+  const added = totals && new Set(measured.paths.map(p => p.path)).size === measured.paths.length &&
+    measured.paths.length === measured.rawPathCount && measured.paths.every(p => SIZE_KEYS.includes(p.kind) || p.added === 0) &&
+    Object.values(totals).reduce((sum, n) => sum + n, 0) === measured.rawAdded ? totals : null
   sizeReceipt = { baseSha, candidate: measured ? { head: measured.head, diffHash: measured.diffHash } : null,
     added: added || null, estimate: plan.estimate || null,
     delta: added && plan.estimate ? Object.fromEntries(SIZE_KEYS.map(k => [k, added[k] - plan.estimate[k]])) : null,

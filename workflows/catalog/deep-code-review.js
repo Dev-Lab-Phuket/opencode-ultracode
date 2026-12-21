@@ -177,6 +177,10 @@ phase('Review')
 const wanted = (args && args.dimensions)
   ? ALL_DIMENSIONS.filter(d => args.dimensions.includes(d.key))
   : ALL_DIMENSIONS
+if (!wanted.length) {
+  return { target, confirmed: [], rejected: [], unresolved: [], reviewIncomplete: true,
+    report: 'Review incomplete: no review dimensions selected.' }
+}
 
 const reviews = await parallel(wanted.map(dim => () =>
   agent(
@@ -276,12 +280,14 @@ const report = survivors.length === 0
        suggested fix. End with a one-paragraph overall assessment. Return only the
        markdown.`,
       { label: 'report', effort: 'low' },
-    )
+    ).catch(() => null)
+const summary = typeof report === 'string' && report.trim() ? report
+  : `Report synthesis unavailable. ${survivors.length} confirmed finding(s); ${rejected.length} refuted.`
 
 return {
   target,
   confirmed: survivors.sort((a, b) => SEV_RANK[a.severity] - SEV_RANK[b.severity]),
   rejected: rejected.map(f => ({ title: f.title, file: f.file, why: f.verdict.reasoning })),
   unresolved, reviewIncomplete,
-  report: [report, incomplete].filter(Boolean).join('\n\n'),
+  report: [summary, incomplete].filter(Boolean).join('\n\n'),
 }
