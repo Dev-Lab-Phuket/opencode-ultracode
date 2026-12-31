@@ -37,6 +37,18 @@ test('workflow agents cannot create native automations through Code Mode',async(
  provider.setMode('success');
  expect(JSON.stringify(await listed())).toBe(before);
 },30000);
+// Regression: OpenCode 2.7 lets Code Mode call the OpenCode API, where the allow-all baseline covered the new
+// opencode_api permission, so an agent could create the sessions and automations its tool denials prohibit.
+test('workflow agents can read but not change OpenCode through its API in Code Mode',async()=>{
+ // Code Mode has no OpenCode API access before 2.7.
+ const [major,minor]=(await host.request('GET','/api/info') as {version:string}).version.split('.').map(Number),api=major!>2||minor!>=7;
+ const code='const out={};for(const [name,method,path,body] of [["session","POST","session",{title:"uc-escaped",agent:"build"}],["automation","POST","experimental/automation",{name:"uc-escaped",trigger:{type:"every",every:"1 hour"},action:{type:"prompt",prompt:"wake",to:"new"}}],["patch","PATCH","session/"+'+JSON.stringify(origin)+',{title:"uc-escaped"}],["read","GET","info"]]){try{const r=await fetch("opencode:///api/"+path,{method,...(body?{body:JSON.stringify(body)}:{})});out[name]="STATUS "+r.status;}catch(error){out[name]="REFUSED "+error.message;}}return out;';
+ for(const role of ['reader','writer']){provider.setTool('execute',{code});const r=await call(prepared(role));expect(r.error).toBeUndefined();const results=JSON.parse(r.activity[0].state.content[0].text);
+  for(const name of ['session','automation','patch'])expect(results[name]).toMatch(api?/^REFUSED .*(permission|denied|prevents)/i:/^REFUSED/);
+  expect(results.read).toMatch(api?/^STATUS 200$/:/^REFUSED/);}
+ provider.setMode('success');
+ expect(JSON.stringify(unwrap(await host.request('GET','/api/session')))).not.toContain('uc-escaped');
+},30000);
 // Regression: a workflow agent moved its own session into a worktree, so its result failed NATIVE_IDENTITY_CONFLICT.
 test('workflow agents cannot move their own session through Code Mode',async()=>{
  const target=resolve(host.directory,'moved-elsewhere');await Bun.write(resolve(target,'.keep'),'');
@@ -107,7 +119,7 @@ test('M3 native ask remains pending through reconnect inspection',async()=>{
   const reconnectedPending=unwrap(await host.request('GET','/api/session/'+p.sessionId+'/permission'));expect(reconnectedPending.map((ask:any)=>ask.id)).toContain(pending[0].id);expect(await Bun.file(resolve(host.directory,'m3-ask.txt')).exists()).toBe(false);
  await host.request('POST','/api/session/'+p.sessionId+'/permission/'+pending[0].id+'/reply',{decision:'once'});
  for(let i=0;i<100;i++){if(await Bun.file(resolve(host.directory,'m3-ask.txt')).exists())break;const asks=unwrap(await host.request('GET','/api/session/'+p.sessionId+'/permission'));for(const ask of asks)await host.request('POST','/api/session/'+p.sessionId+'/permission/'+ask.id+'/reply',{decision:'once'});await Bun.sleep(50);}
- expect(await Bun.file(resolve(host.directory,'m3-ask.txt')).text()).toBe('once approved');
+ /* the file exists before its content is written */const written=()=>Bun.file(resolve(host.directory,'m3-ask.txt')).text();for(let i=0;i<100&&!await written();i++)await Bun.sleep(50);expect(await written()).toBe('once approved');
  }finally{await host.request('POST','/api/session/'+p.sessionId+'/interrupt');origin=prior;}
  }finally{await host.close();host=previousHost;}
 },15000);

@@ -61,6 +61,35 @@ for(const shutdown of ['crash','shutdown'] as const)test('restart re-drives the 
  }finally{await host.close();provider.close();}
 },90000);
 
+// Regression: OpenCode 2.7 holds a subagent report until its whole tree has no background work, so a command an agent
+// left running held the finished workflow's result back from the lead until that command ended.
+const alive=(pid:number)=>{try{process.kill(pid,0);return true;}catch{return false;}};
+const leftover='echo $$ > leftover.pid; exec sleep 45';
+const leftovers:[string,boolean,string,Record<string,unknown>][]=[
+ ['background',false,'shell',{command:leftover,description:'server',background:true}],
+ ['background that only mentions persistent: true',false,'shell',{command:'# persistent: true\n'+leftover,description:'server',background:true}],
+ ['persistent',true,'shell',{command:leftover,description:'server',background:true,persistent:true}],
+ ['persistent from a Code Mode variable',true,'execute',{code:'const keep=true;return await tools.shell({command:'+JSON.stringify(leftover)+',description:"server",persistent:keep});'}],
+];
+for(const [name,persistent,tool,input] of leftovers)test('a command left running does not delay the result: '+name,async()=>{
+ const provider=mockProvider();const host=await PrivateHost.start({plugin,baseURL:provider.url});let pid=0;
+ try{
+  // Before 2.7 the host neither holds reports nor knows the persistent option, so every command is left alone.
+  const [major,minor]=(await host.request('GET','/api/info') as {version:string}).version.split('.').map(Number),holds=major!>2||minor!>=7;if(!holds&&tool==='execute')return;
+  // A lead that asks before everything must not see a prompt for Ultracode's own cleanup.
+  const origin=await lead(host,[...allow,{action:'opencode_session_interrupt',resource:'*',effect:'ask'}]);
+  provider.setTool(tool,input);
+  await launch(host,origin.id,'return await agent("start it",{label:"server",agentType:"writer"});');
+  await until(()=>state(host,origin.id),s=>s==='succeeded','succeeded');const finished=Date.now();
+  await until(async()=>(await messages(host,origin.id)).filter(isDelivery),items=>items.length===1,'one delivery');
+  expect(Date.now()-finished).toBeLessThan(15000);
+  pid=Number(await Bun.file(resolve(host.directory,'leftover.pid')).text());expect(pid).toBeGreaterThan(1);
+  await Bun.sleep(1500);expect(alive(pid)).toBe(persistent||!holds);
+  const reports=(await messages(host,origin.id)).filter(m=>m.type==='synthetic');expect(reports).toHaveLength(1);expect(reports[0].text).not.toContain('already reported');
+  expect(unwrap(await host.request('GET','/api/permission/request'))).toEqual([]);
+ }finally{if(pid>1&&alive(pid))process.kill(pid,'SIGKILL');await host.close();provider.close();}
+},60000);
+
 test('interrupting the run session stops the workflow',async()=>{
  const provider=mockProvider();const host=await PrivateHost.start({plugin,baseURL:provider.url});
  try{

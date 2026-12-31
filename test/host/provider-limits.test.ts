@@ -12,10 +12,10 @@ async function setup(host:PrivateHost,source='return await agent("fixture",{stal
  const view=()=>host.request('POST','/api/rpc/ultracode.view.v1/snapshot',{input:{sessionID:origin.id}}).then((r:any)=>r.output.runs[0]);
  const run:any=await until(view,r=>!!r);return {origin:origin.id,id:run.id,view,invoke,inspect:async()=>JSON.parse((await invoke({action:'inspect',id:run.id})).text)};
 }
-const quota=(at:number)=>({error:{type:'usage_limit_reached',message:'You have reached your usage limit',resets_at:at}});
+const quota=(at:number)=>({error:{type:'usage_limit_reached',message:'You have reached your usage limit',resets_at:at}}),quotaIn=(ms:number)=>()=>quota(Date.now()+ms);
 test('quota wait journals visibility and same-session continuation without stall restart',async()=>{
  const provider=mockProvider(),host=await PrivateHost.start({plugin,baseURL:provider.url});try{
- provider.setLimit(1,429,quota(Date.now()+3000));const run=await setup(host);
+ provider.setLimit(1,429,quotaIn(3000));const run=await setup(host);
  const waiting:any=await until(run.inspect,r=>!!r.agents[0]?.limitWait);expect(waiting.limitWaitCount).toBe(1);expect(waiting.agents[0].limitWait.waitNumber).toBe(1);
  const child=(await run.view()).agents[0].sessionID;await until(run.view,r=>r.state==='succeeded');const inspected=await run.inspect();
  expect(inspected.events.filter((e:any)=>e.type==='LimitWait')).toHaveLength(1);expect(inspected.events.filter((e:any)=>e.type==='AgentStalled')).toHaveLength(0);expect(inspected.attempts).toHaveLength(1);
@@ -36,11 +36,11 @@ test('distant reset fails immediately',async()=>{
  }finally{await host.close();provider.close();}
 },30000);
 for(const action of ['stop','pause'])test(action+' interrupts provider wait promptly',async()=>{
- const provider=mockProvider(),host=await PrivateHost.start({plugin,baseURL:provider.url});try{provider.setLimit(1,429,quota(Date.now()+3000));const run=await setup(host);await until(run.inspect,r=>!!r.agents[0]?.limitWait);expect((await run.invoke({action,id:run.id})).error).toBeUndefined();await until(run.view,r=>r.state===(action==='pause'?'paused':'stopped'),5000);if(action==='pause'){await Bun.sleep(6000);expect((await run.invoke({action:'resume',id:run.id})).error).toBeUndefined();await until(run.view,r=>r.state==='succeeded');expect((await run.inspect()).limitWaitCount).toBe(1);}}finally{await host.close();provider.close();}
+ const provider=mockProvider(),host=await PrivateHost.start({plugin,baseURL:provider.url});try{provider.setLimit(1,429,quotaIn(3000));const run=await setup(host);await until(run.inspect,r=>!!r.agents[0]?.limitWait);expect((await run.invoke({action,id:run.id})).error).toBeUndefined();await until(run.view,r=>r.state===(action==='pause'?'paused':'stopped'),5000);if(action==='pause'){await Bun.sleep(6000);expect((await run.invoke({action:'resume',id:run.id})).error).toBeUndefined();await until(run.view,r=>r.state==='succeeded');expect((await run.inspect()).limitWaitCount).toBe(1);}}finally{await host.close();provider.close();}
 },45000);
 for(const crash of [false,true])test('provider wait survives '+(crash?'crash':'shutdown'),async()=>{
  const provider=mockProvider();let host=await PrivateHost.start({plugin,baseURL:provider.url});try{
- provider.setLimit(1,429,quota(Date.now()+5000));const run=await setup(host);await until(run.inspect,r=>!!r.agents[0]?.limitWait);const child=(await run.view()).agents[0].sessionID,root=host.root,origin=run.origin;
+ provider.setLimit(1,429,quotaIn(5000));const run=await setup(host);await until(run.inspect,r=>!!r.agents[0]?.limitWait);const child=(await run.view()).agents[0].sessionID,root=host.root,origin=run.origin;
  if(crash)await host.crash();else await host.shutdown();host=await PrivateHost.start({plugin,baseURL:provider.url,root});
  const view=()=>host.request('POST','/api/rpc/ultracode.view.v1/snapshot',{input:{sessionID:origin}}).then((r:any)=>r.output.runs[0]);await until(view,r=>r?.state==='succeeded');const current:any=await view();expect(current.agents[0].sessionID).toBe(child);expect(current.limitWaitCount).toBe(1);expect(current.agents[0].attempts).toHaveLength(1);
  }finally{await host.close();provider.close();}
@@ -65,7 +65,7 @@ test('a pending native provider retry is not a stall and is visible',async()=>{
 test('wait holds new same-run calls but not running calls or another run',async()=>{
  const provider=mockProvider(),host=await PrivateHost.start({plugin,baseURL:provider.url});try{
  // Aim the limit at the 'limited' agent: parallel agents reach the provider in nondeterministic order.
- provider.setLimit(1,429,quota(Date.now()+6000),{},body=>JSON.stringify(body.messages).includes('limited'));provider.setResponder(body=>({tool:{name:'shell',input:{command:'sleep 0.5',description:'running agent continues'}}}));
+ provider.setLimit(1,429,quotaIn(12000),{},body=>JSON.stringify(body.messages).includes('limited'));provider.setResponder(body=>({tool:{name:'shell',input:{command:'sleep 0.5',description:'running agent continues'}}}));
  const first=await setup(host,'return await parallel([()=>agent("limited"),async()=>{await agent("already running");return await agent("not started yet");}]);');
  await until(first.inspect,r=>!!r.agents[0]?.limitWait);await until(first.inspect,r=>r.agents.length===3);const pending=await first.inspect();expect(pending.agents[1].state).toBe('settled');expect(pending.agents[2].state).toBe('prepared');
  const other=await setup(host,'return await agent("other run");');await until(other.view,r=>r.state==='succeeded');expect((await first.inspect()).agents[2].state).toBe('prepared');await until(first.view,r=>r.state==='succeeded');
