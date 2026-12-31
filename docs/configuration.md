@@ -92,7 +92,7 @@ A repository-root `.worktreeinclude` automatically carries local setup into agen
 
 For example, list `.env`, `app/.env`, or `app/lib/core/env.g.dart` on separate lines. Inside a wholly ignored directory, a leading `**/` pattern copies files only if the directory itself matches or the first name after `**/` occurs in that directory’s path: `**/.claude/skills/*.md` reaches ignored `.claude/`, but use `vendor/**/config.json` rather than `**/config.json` for ignored `vendor/`.
 
-Lead-created worktrees require the same preparation from the main checkout plus documented project setup before launching workflows. A single milestone chain uses the current checkout unless the user requests a separate worktree; parallel milestone tracks each use a prepared linked worktree passed as `workspace`. If no include file exists and checks reveal missing ignored local setup, the lead copies the needed ignored files from the main checkout instead of asking for example configuration.
+Lead-created worktrees require the same preparation from the main checkout plus documented project setup before launching workflows. A single milestone chain uses the current checkout unless the user requests a separate worktree; parallel milestone tracks each use a prepared linked worktree passed as `workspace`. If no include file exists and checks reveal missing ignored local setup, the lead copies the needed ignored files from the main checkout instead of asking for example configuration. The lead is instructed to remove a worktree it created once its commits are in another branch and it has no uncommitted files; the branch stays. Ultracode itself never removes lead-created or user-created worktrees.
 
 ## Restart and checkpoints
 

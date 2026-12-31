@@ -112,3 +112,17 @@ Milestones size work for building and verification; they are not a pull-request 
 ## Worktree preparation
 
 Use repository-root `.worktreeinclude` with `.gitignore` syntax. Copy matching gitignored setup only, preserving relative paths and modes; never overwrite existing files or follow escaping symlinks. For leading `**/` inside wholly ignored directories, the directory must match or contain the first name after `**/`; otherwise name it explicitly. Run documented setup before launch. Without an include file, copy only needed ignored setup from the main checkout and retry. Missing example configuration is not a user blocker; reuse local setup, never invent secrets.
+
+## Worktree cleanup
+
+Ultracode removes only the worktrees it creates for `isolation:"worktree"` agents. Worktrees you create stay on disk, often with gigabytes of build output, until you remove them.
+
+- **When.** Remove a track's worktree as soon as its commits are in another branch that stays, such as the integration or pull-request branch, and no remaining milestone needs that worktree. Before the final roadmap report, run `git worktree list` and handle any you missed, including worktrees no workflow ran in.
+- **Only remove your own.** Remove worktrees that you or an agent you launched created for this work. Leave the user's worktrees, other sessions' worktrees and any checkout in use. If you can't tell who created one, report it instead.
+- **Check first.** All of these must hold:
+  - No run using it is active, paused, awaiting approval or still to be retried; a retry needs its original workspace.
+  - `git status --porcelain` in the worktree prints nothing.
+  - `git merge-base --is-ancestor <track-branch> <kept-branch>` succeeds.
+  - `git status --porcelain --ignored` lists only files you copied in unchanged or can rebuild. Removal deletes ignored files too.
+- **How.** Stop processes you started there, then run `git worktree remove <path>` from another checkout, never `--force` or a manual folder delete. Keep the branch. If Git refuses, leave the worktree in place.
+- **Report.** Name each worktree you leave behind, with its path and the reason.
