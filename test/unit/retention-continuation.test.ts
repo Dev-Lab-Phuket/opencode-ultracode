@@ -56,9 +56,17 @@ test('directory replacement in unlink hook cannot delete either replacement or p
  retentionFaults.set(s,point=>{if(point==='before-unlink'){retentionFaults.delete(s);renameSync(path,path+'-old');mkdirSync(path,{mode:0o700});writeFileSync(join(path,hash),'replacement');}});
  expect(()=>s.withMaintenance(()=>collectArtifacts(s,{}))).toThrow('STORAGE_DIRECTORY_CHANGED');expect(await readFile(join(path,hash),'utf8')).toBe('replacement');expect(await readFile(join(path+'-old',hash),'utf8')).toBe('original');
 }));
-test('compact refuses terminal runs with unsettled calls and uncertainty',()=>fixture(async s=>{
- s.db.query("INSERT INTO runs(id,identity,snapshot,state) VALUES('r','i','{}','succeeded')").run();
- s.db.query('INSERT INTO host_calls VALUES(?,0,?,?,?,?,?,?,?,?,?,?)').run('r','op','{}','a','child','input','running',null,null,null,1);
- expect(()=>compactRetention(s,()=>false)).toThrow('RETENTION_RUNTIME_BUSY');s.db.query('DELETE FROM host_calls').run();
- s.transaction(()=>s.event('r','AttemptUncertain',{}));expect(()=>compactRetention(s,()=>false)).toThrow('RETENTION_RUNTIME_BUSY');
+test('leftovers of a finished run never block compact and survive it; the same rows of an unfinished or unknown run refuse',()=>fixture(async s=>{
+ s.db.query("INSERT INTO runs(id,identity,snapshot,state) VALUES('r','i','{}','failed')").run();
+ s.db.query('INSERT INTO host_calls VALUES(?,0,?,?,?,?,?,?,?,?,?,?)').run('r','op','{}','a','child','input','dispatching',null,null,null,1);
+ s.db.query('INSERT INTO attempts VALUES(?,?,0,?,?,?,1,1)').run('a','r','child','input','prepared');
+ s.db.query('INSERT INTO artifact_reservations VALUES(?,?,?)').run('r','a'.repeat(64),1);
+ s.transaction(()=>{s.event('r','AttemptUncertain',{});s.event('r','NotificationUncertain',{});});
+ const rows=()=>['host_calls','attempts','artifact_reservations','run_events'].map(table=>s.db.query('SELECT * FROM '+table).all());
+ const before=rows();expect(compactRetention(s,()=>false).integrity).toBe('ok');expect(rows()).toEqual(before);
+ s.db.query("UPDATE runs SET state='paused'").run();expect(()=>compactRetention(s,()=>false)).toThrow('RETENTION_RUNTIME_BUSY');s.db.query("UPDATE runs SET state='failed'").run();
+ for(const [table,code] of [['host_calls','RETENTION_RUNTIME_BUSY'],['attempts','RETENTION_RUNTIME_BUSY'],['run_events','RETENTION_RUNTIME_BUSY'],['artifact_reservations','RETENTION_PENDING_PUBLICATION']]){
+  s.db.query('UPDATE '+table+" SET run_id='unknown'").run();expect(()=>compactRetention(s,()=>false)).toThrow(code);s.db.query('UPDATE '+table+" SET run_id='r'").run();
+ }
+ s.db.query("INSERT INTO completion_deliveries VALUES('d','r','prepared','hash',1)").run();expect(()=>compactRetention(s,()=>false)).toThrow('RETENTION_PENDING_PUBLICATION');
 }));

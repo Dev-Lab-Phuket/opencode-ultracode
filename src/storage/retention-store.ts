@@ -33,6 +33,7 @@ function exists(store:Store,sql:string,id:string){return !!store.db.query(sql).g
 /** Conservative physical-run fence, shared by reporting and mutation. Unknown states stay protected. */
 export function inspectionSkip(store:Store,row:Candidate,policy:RetentionPolicy,now:number):string|null {
  if(!terminal.has(row.state))return 'RUN_NOT_SETTLED';
+ if(store.runActive(row.id))return 'RUN_ACTIVE';
  if(row.details_expired_at!==null)return 'DETAILS_ALREADY_EXPIRED';
  if(exists(store,"SELECT 1 FROM host_calls WHERE run_id=? AND state NOT IN ('settled','cancelled') LIMIT 1",row.id))return 'UNSETTLED_CALL';
  if(exists(store,"SELECT 1 FROM attempts WHERE run_id=? AND state NOT IN ('settled','cancelled','not-created','stalled') LIMIT 1",row.id))return 'UNSETTLED_ATTEMPT';
@@ -72,12 +73,14 @@ export function lastRetentionSweep(store:Store){return store.db.query('SELECT la
 /** The single synchronous owner-fenced maintenance runner; subsequent stages extend this boundary.
  * Quota admission is intentionally unchanged: over-capacity maintenance rolls back and reports capacity.
  */
-export function runRetentionMaintenance(store:Store,setting:unknown=undefined,clock:RetentionClock=Date.now,ids?:string[]){
+export function runRetentionMaintenance(store:Store,setting:unknown=undefined,clock:RetentionClock=Date.now,ids?:string[],budgetMs=Infinity){
  if(retentionPolicy(setting)===false)return retentionBatch(store,setting,clock,ids);
- return store.retention(setting,clock,ids);
+ return store.retention(setting,clock,ids,budgetMs);
 }
-/** Internal fixed deletion plan; Store.retention supplies the non-growth fence. */
-export function retentionBatch(store:Store,setting:unknown=undefined,clock:RetentionClock=Date.now,ids?:string[]){
+/** Internal fixed deletion plan; Store.retention supplies the non-growth fence.
+ * `budgetMs` ends the inspection and archive phases early, each after at least one item; the cursors keep the rest.
+ * Named families have no cursor, so they are always finished. */
+export function retentionBatch(store:Store,setting:unknown=undefined,clock:RetentionClock=Date.now,ids?:string[],budgetMs=Infinity){
  const policy=retentionPolicy(setting),now=clock();store.assertOwner();
  if(policy===false)return {operation:'apply',dryRun:false,enabled:false,artifacts:{scanned:0,filesDeleted:0,bytesDeleted:0,protectedFiles:0,skippedEntries:0,failures:0,continuation:false},scripts:{scanned:0,filesDeleted:0,bytesDeleted:0,continuation:false,skippedReasons:[]},familiesArchived:0,attemptsArchived:0,archiveLogicalBytesFreed:0,archiveRemaining:0,detailsExpired:0,logicalBytesFreed:0,scanned:0,remaining:0,cursor:0,continuation:false,skippedReasons:[]};
  {
@@ -85,7 +88,9 @@ export function retentionBatch(store:Store,setting:unknown=undefined,clock:Reten
   const inspectionDone=!!cycle?.active&&!!cycle.inspection_done,archiveDone=!!cycle?.active&&!!cycle.archive_done;
   const newest=archiveDone&&!ids?new Set<string>():newestArchiveFamilies(store,policy.protectNewest);
   const prior=lastRetentionSweep(store),batch=inspectionDone?[]:rows(store,prior?.cursor??0,policy.familyBatch),skips:Record<string,number>={};let detailsExpired=0,logicalBytesFreed=0;
+  const inspected:Candidate[]=[],inspectUntil=performance.now()+budgetMs;
   for(const candidate of batch){
+   if(inspected.length&&performance.now()>=inspectUntil)break;inspected.push(candidate);
    // Legacy timestamps are first observed here, never by a read-only report.
    if(terminal.has(candidate.state)&&candidate.settled_at===null&&candidate.first_seen_at===null){store.db.query('INSERT INTO retention_runs(run_id,first_seen_at) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET first_seen_at=COALESCE(retention_runs.first_seen_at,excluded.first_seen_at)').run(candidate.id,now);candidate.first_seen_at=now;}
    const reason=inspectionSkip(store,candidate,policy,now);if(reason){skips[reason]=(skips[reason]??0)+1;continue;}
@@ -96,19 +101,21 @@ export function retentionBatch(store:Store,setting:unknown=undefined,clock:Reten
    }
    store.db.query('UPDATE retention_runs SET details_expired_at=? WHERE run_id=? AND details_expired_at IS NULL').run(now,candidate.id);detailsExpired++;
   }
-  const end=batch.at(-1)?.rowid??prior?.cursor??0;
+  const end=inspected.at(-1)?.rowid??prior?.cursor??0;
   const remaining=inspectionDone?0:store.db.query('SELECT 1 FROM runs WHERE rowid>? LIMIT 1').get(end)?1:0;
   const cursor=remaining?end:0;
   store.db.query('INSERT INTO retention_sweeps VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET last_sweep_at=excluded.last_sweep_at,cursor=excluded.cursor').run(now,cursor);
   const archiveCursor=(store.db.query('SELECT cursor FROM archive_sweeps WHERE id=1').get() as {cursor:number}|null)?.cursor??0;
   const archiveBatch=archiveDone&&!ids?[]:archiveFamilies(store,archiveCursor,policy.familyBatch,ids,policy);let familiesArchived=0,attemptsArchived=0,archiveLogicalBytesFreed=0;
-  for(const family of archiveBatch){const result=classifyArchive(store,family,policy,now,!!ids,newest);if(result.reason){skips[result.reason]=(skips[result.reason]??0)+1;continue;}for(const archive of result.archives){const before=archiveLogicalSize(store,archive.physicalId);writeArchive(store,archive);archiveLogicalBytesFreed+=before-archiveLogicalSize(store,archive.physicalId);attemptsArchived++;}familiesArchived++;}
-  for(const family of archiveBatch)if(family.members.some(member=>store.db.query('SELECT 1 FROM run_archives a WHERE a.run_id=? AND EXISTS(SELECT 1 FROM artifact_refs r WHERE r.run_id=a.run_id)').get(member.id))&&archiveWithinBudget(store,family,policy))for(const member of family.members)releaseArchiveReferences(store,member.id);
-  const endArchive=archiveBatch.at(-1)?.cursor??archiveCursor,archiveRemaining=ids||archiveDone?0:store.db.query('SELECT 1 FROM retention_families WHERE sequence>? LIMIT 1').get(endArchive)?1:0;
+  const visited:typeof archiveBatch=[],archiveUntil=performance.now()+(ids?Infinity:budgetMs);
+  for(const family of archiveBatch){if(visited.length&&performance.now()>=archiveUntil)break;visited.push(family);const result=classifyArchive(store,family,policy,now,!!ids,newest);if(result.reason){skips[result.reason]=(skips[result.reason]??0)+1;continue;}for(const archive of result.archives){const before=archiveLogicalSize(store,archive.physicalId);writeArchive(store,archive);archiveLogicalBytesFreed+=before-archiveLogicalSize(store,archive.physicalId);attemptsArchived++;}familiesArchived++;}
+  for(const family of visited)if(family.members.some(member=>store.db.query('SELECT 1 FROM run_archives a WHERE a.run_id=? AND EXISTS(SELECT 1 FROM artifact_refs r WHERE r.run_id=a.run_id)').get(member.id))&&archiveWithinBudget(store,family,policy))for(const member of family.members)releaseArchiveReferences(store,member.id);
+  const endArchive=visited.at(-1)?.cursor??archiveCursor,archiveRemaining=ids||archiveDone?0:store.db.query('SELECT 1 FROM retention_families WHERE sequence>? LIMIT 1').get(endArchive)?1:0;
   if(!ids)store.db.query('INSERT INTO retention_cycle VALUES(1,1,?,?) ON CONFLICT(id) DO UPDATE SET active=1,inspection_done=excluded.inspection_done,archive_done=excluded.archive_done').run(remaining?0:1,archiveRemaining?0:1);
   if(!ids)store.db.query('INSERT INTO archive_sweeps VALUES(1,?) ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor').run(archiveRemaining?endArchive:0);
-  // Archiving drops a run's policy, so saved-workflow sources it alone referenced become reclaimable.
-  if(familiesArchived)collectWorkflowSources(store);
-  return {operation:'apply',dryRun:false,enabled:true,detailsExpired,logicalBytesFreed,familiesArchived,attemptsArchived,archiveLogicalBytesFreed,archiveRemaining,scanned:batch.length,remaining,cursor,continuation:remaining>0||archiveRemaining>0,skippedReasons:Object.entries(skips).map(([reason,count])=>({reason,count}))};
+  // Archiving drops a run's policy, so saved-workflow sources it alone referenced become reclaimable. Finding them reads
+  // every snapshot, so a sweep does it once, as its archive phase ends.
+  if(ids?familiesArchived:!archiveDone&&!archiveRemaining)collectWorkflowSources(store);
+  return {operation:'apply',dryRun:false,enabled:true,detailsExpired,logicalBytesFreed,familiesArchived,attemptsArchived,archiveLogicalBytesFreed,archiveRemaining,scanned:inspected.length,remaining,cursor,continuation:remaining>0||archiveRemaining>0,skippedReasons:Object.entries(skips).map(([reason,count])=>({reason,count}))};
  }
 }

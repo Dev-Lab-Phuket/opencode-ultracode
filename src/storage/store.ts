@@ -51,15 +51,17 @@ export class Store {
  promptWarningChars=20000;
  readonly retentionInvalidators=new Set<()=>void>();
  retentionClock:()=>number=Date.now;
+ /** Runs still executing, delivering or reporting: maintenance skips them instead of waiting for them. */
+ runActive:(id:string)=>boolean=()=>false;
  private readers=0;private maintaining=false;private deletionBaseline?:{pages:number;artifacts:number};
  private accountedArtifacts(){return (this.db.query('SELECT COALESCE(SUM(bytes),0) AS n FROM (SELECT bytes FROM artifact_refs UNION ALL SELECT bytes FROM artifact_reservations)').get() as {n:number}).n;}
  /** Closed maintenance entry: no caller-supplied callback can obtain quota relief. */
- retention(setting:unknown,clock:RetentionClock,ids?:string[]){return this.withMaintenance(()=>{
+ retention(setting:unknown,clock:RetentionClock,ids?:string[],budgetMs=Infinity){return this.withMaintenance(()=>{
   if(this.db.inTransaction)throw Error('RETENTION_OPEN_TRANSACTION');
    if(ids){closeArtifactScan(this);closeScriptScan(this);}
   this.deletionBaseline={pages:(this.db.query('PRAGMA page_count').get() as {page_count:number}).page_count,artifacts:this.accountedArtifacts()};
-  let result:ReturnType<typeof retentionBatch>;try{result=this.transaction(()=>retentionBatch(this,setting,clock,ids));}finally{this.deletionBaseline=undefined;}
-  retentionFaults.get(this)?.('after-commit');this.retentionGeneration++;for(const invalidate of this.retentionInvalidators)invalidate();const artifacts=collectArtifacts(this,setting),policy=retentionPolicy(setting),scripts=collectArchiveScripts(this,policy===false?0:policy.familyBatch);const continuation=result.continuation||artifacts.continuation||scripts.continuation;if(!ids&&!continuation){this.deletionBaseline={pages:(this.db.query('PRAGMA page_count').get() as {page_count:number}).page_count,artifacts:this.accountedArtifacts()};try{this.transaction(()=>this.db.query('UPDATE retention_cycle SET active=0 WHERE id=1').run());}finally{this.deletionBaseline=undefined;}closeScriptScan(this);closeArtifactScan(this);}return {...result,artifacts,scripts,continuation};
+  let result:ReturnType<typeof retentionBatch>;try{result=this.transaction(()=>retentionBatch(this,setting,clock,ids,budgetMs));}finally{this.deletionBaseline=undefined;}
+  retentionFaults.get(this)?.('after-commit');if(result.detailsExpired||result.familiesArchived){this.retentionGeneration++;for(const invalidate of this.retentionInvalidators)invalidate();}const artifacts=collectArtifacts(this,setting),policy=retentionPolicy(setting),scripts=collectArchiveScripts(this,policy===false?0:policy.familyBatch);const continuation=result.continuation||artifacts.continuation||scripts.continuation;if(!ids&&!continuation){this.deletionBaseline={pages:(this.db.query('PRAGMA page_count').get() as {page_count:number}).page_count,artifacts:this.accountedArtifacts()};try{this.transaction(()=>this.db.query('UPDATE retention_cycle SET active=0 WHERE id=1').run());}finally{this.deletionBaseline=undefined;}closeScriptScan(this);closeArtifactScan(this);}return {...result,artifacts,scripts,continuation};
  });}
  /** One batch of the inline saved-workflow catalog migration. Rewrites only shrink snapshots, so like retention it
   * may run over capacity but never grows the journal. */
