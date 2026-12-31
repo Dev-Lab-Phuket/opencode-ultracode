@@ -13,6 +13,8 @@ test('startup validates resolved interrupted-tool option and preserves omitted/d
   for(const value of ['true',0,1,null,{},[]])await expect(resolvePluginOptions(context({resumeInterruptedTools:value}))).rejects.toThrow('RESUME_INTERRUPTED_TOOLS_BOOLEAN');
   for(const value of [true,false])expect((await resolvePluginOptions(context({failOnRefusedTools:value}))).options.failOnRefusedTools).toBe(value);
   for(const value of ['false',0,null,{}])await expect(resolvePluginOptions(context({failOnRefusedTools:value}))).rejects.toThrow('FAIL_ON_REFUSED_TOOLS_BOOLEAN');
+  for(const value of [undefined,true,false]){const options=value===undefined?{}:{stopLeftoverCommands:value};expect((await resolvePluginOptions(context(options))).options.stopLeftoverCommands).toBe(value);}
+  for(const value of ['false',0,null,{}])await expect(resolvePluginOptions(context({stopLeftoverCommands:value}))).rejects.toThrow('STOP_LEFTOVER_COMMANDS_BOOLEAN');
   for(const value of [undefined,true,false]){const options=value===undefined?{}:{attachWorktreeAgents:value};expect((await resolvePluginOptions(context(options))).options.attachWorktreeAgents).toBe(value);}
   for(const value of ['false',0,null,{}])await expect(resolvePluginOptions(context({attachWorktreeAgents:value}))).rejects.toThrow('ATTACH_WORKTREE_AGENTS_BOOLEAN');
   // Project registration wins over selected host options, including invalid shadowed values.

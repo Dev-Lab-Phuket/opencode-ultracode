@@ -27,7 +27,7 @@ import type {RoadmapIntent} from '../roadmap/types';
 export interface Authority {assert(resource:string):Promise<void>}
 export interface ServiceDependencies {
  propose(controller:Controller,input:Record<string,unknown>,host?:Context):Promise<{id:string;identity:string;baseline:JSONValue}>;
- adapter(id:string,autoResume?:boolean):Promise<DurableAdapter&InspectableAdapter&{host?:Context;suspend?():void;dispose?():Promise<void>}>;
+ adapter(id:string,autoResume?:boolean):Promise<DurableAdapter&InspectableAdapter&{host?:Context;suspend?():void;stopLeftovers?():Promise<void>;dispose?():Promise<void>}>;
  delivery(origin:string,id?:string):Delivery;
  /** Called after each execution task ends, whatever its outcome. */
  settled?(id:string):void;
@@ -62,7 +62,7 @@ export class ControlService {
  isDismissed(id:string){const actual=this.resolve(id);return terminalRunStates.has(this.store.head(actual).state)&&!!this.store.db.query('SELECT 1 FROM run_dismissals WHERE run_id=? AND attempt_id=?').get(this.stableId(actual),actual);}
  private desired=new Map<string,'pause'|'stop'>();
  private restarting=new Set<string>();
- private adapters=new Map<string,DurableAdapter&InspectableAdapter&{host?:Context;suspend?():void}>();
+ private adapters=new Map<string,DurableAdapter&InspectableAdapter&{host?:Context;suspend?():void;stopLeftovers?():Promise<void>}>();
  private migrating=new Set<string>();
 private binding=new Map<string,Context>();
  private bindRevision(id:string,retryOf?:{stable:string;latest:string},binding?:RoadmapBinding,reportingDisabled=false,launchPlan?:Record<string,unknown>,origin?:string,milestoneId?:string,intent?:RoadmapIntent){
@@ -160,11 +160,11 @@ private binding=new Map<string,Context>();
   if(text!==row.text)this.store.db.query('UPDATE delivery_texts SET text=? WHERE id=?').run(text,row.id);
  }
  /** Every delivery path repairs the rejection notice first; a failed write throws and blocks the send. */
- private async deliverCompletion(controller:Controller,id:string,origin:string){this.store.transaction(()=>this.noteRejections(id));await controller.deliver(id,this.delivery(id,origin));}
+ private async deliverCompletion(controller:Controller,id:string,origin:string){this.store.transaction(()=>this.noteRejections(id));await this.adapters.get(id)?.stopLeftovers?.().catch(()=>{/* the result still goes out; the host reports it when the commands end */});await controller.deliver(id,this.delivery(id,origin));}
  private async reportRoadmap(id:string){try{await this.observeRoadmap(id);}catch(error){this.store.transaction(()=>this.store.event(id,'RoadmapReportingFailed',{message:String(error)}));}}
  private async execute(id:string){return this.store.withRetentionRead(()=>this.executeDetails(id));}
  private async executeDetails(id:string){
-  let adapter:(DurableAdapter&InspectableAdapter&{suspend?():void;dispose?():Promise<void>})|undefined;
+  let adapter:(DurableAdapter&InspectableAdapter&{suspend?():void;stopLeftovers?():Promise<void>;dispose?():Promise<void>})|undefined;
   const row=this.store.get(id),snapshot=parseJSON(row.snapshot) as unknown as Snapshot;
   try{
    // Controller admission rechecks progression after reconciling any owned active sessions.

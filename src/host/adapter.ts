@@ -6,7 +6,7 @@ import {canonical,parseJSON,type JSONValue} from '../contracts/json';
 import {spec as validateSpec,DEFAULT_MAX_TOOL_CALLS,DEFAULT_STALL_MS,type Outcome,type Usage} from '../contracts/v1';
 import {resourceSignalText} from './resources';
 import {PROBLEM_TOOL,PROBLEM_INSTRUCTION} from '../storage/problems';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {DEFAULT_ACTION,intersect,match,runPolicyLayer,type Rule} from './policy';
 import {profile} from '../agents/profiles';
 import {listed,roleDenied,compiledRoleRules,mutationActions} from '../agents/role-policy';
@@ -28,6 +28,8 @@ import {progressionError} from '../roadmap/progression';
 import {Transcripts,nativeHistoryFailure} from './transcript';
 type Session=Awaited<ReturnType<Context['session']['get']>>;
 type ToolCall={sessionID:string;messageID:string;id:string};
+/** The host's own tool that interrupts a session and stops its background commands; its permission has the same name. */
+const INTERRUPT_TOOL='opencode_session_interrupt';
 const toolCallKey=(messageID:string,id:string,name:string)=>JSON.stringify([messageID,id,name]);
 class ToolRefusal extends Tool.Error {constructor(readonly code:string,message=code){super({message});}}
 const digest=(value:unknown)=>createHash('sha256').update(canonical(value)).digest('hex');
@@ -54,6 +56,8 @@ export interface NativeRun {
  autoResume?:boolean;
  resumeInterruptedTools?:boolean;
  failOnRefusedTools?:boolean;
+ /** Stop background commands agents left running when the workflow finishes; default true. */
+ stopLeftoverCommands?:boolean;
  modelAvailabilityTimeoutMs?:number;
  stallMs?:number;
  /** Tool calls (nested Code Mode calls included) one owned session may start before it is interrupted; 0 disables. */
@@ -74,7 +78,7 @@ export interface NativeRun {
  ownsSession(sessionID:string):boolean;
  authorizeSession?(sessionID:string,guard:()=>Promise<void>):()=>void;
 }
-interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;transcriptReleased?:boolean;admission?:Promise<boolean>;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
+interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;transcriptReleased?:boolean;stoppable?:boolean;admission?:Promise<boolean>;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
 export class OpenCodeAdapter implements DurableAdapter {
  private transcripts?:Transcripts;
  private bindings=new Map<string,Binding>();
@@ -88,6 +92,7 @@ export class OpenCodeAdapter implements DurableAdapter {
  private recoveringTools=new Map<string,Promise<boolean>>();
  private continuationProgress=new Map<string,{input:string;progress:string}>();
  private toolCalls=new Map<string,number>();
+ private stopping=new Set<string>();
  /** Record only failures before the tool body starts, not errors returned by the body. */
  private refuseTool(call:ToolCall,name:string,error:unknown):never{
   const binding=this.bindings?.get(call.sessionID);
@@ -214,6 +219,7 @@ export class OpenCodeAdapter implements DurableAdapter {
    const b=await this.guard(event.sessionID);if(!b||![b.prepared.inputId,...this.repairs(b.prepared).map(r=>r.id)].includes(event.messageID)){this.revoked.add(event.sessionID);await this.ctx.session.interrupt({sessionID:event.sessionID});throw new Tool.Error({message:'EXCLUSIVE_INPUT_REQUIRED'});}
   }));
   this.registrations.push(await this.ctx.session.hook('context',async event=>{
+   if(this.stopping.has(event.sessionID))throw new Tool.Error({message:'WORKFLOW_FINISHED'});
    // A fast host can request context before prompt() returns the canonical input.
    const pending=this.bindings.get(event.sessionID)?.admission;
    if(pending&&!await pending)throw new Tool.Error({message:'ADMISSION_ABORTED'});
@@ -243,11 +249,31 @@ export class OpenCodeAdapter implements DurableAdapter {
    await this.executableAuthority(event.sessionID,event.messageID);
   }catch(error){this.refuseTool(event,event.tool,error);}}));
   this.registrations.push(await this.ctx.permission.hook('evaluate',async event=>{
+   // Ultracode's own cleanup of its finished agents never prompts; an explicit deny still wins.
+   if(event.action===INTERRUPT_TOOL&&event.effect==='ask'&&event.sessionID===this.cleanupSession()&&event.resources.length>0&&event.resources.every(id=>this.stopping.has(id))){event.effect='allow';return;}
    const b=await this.guard(event.sessionID);if(!b)return;
    if(this.denied(b.prepared.spec.role,event.action,event.action)){event.effect='deny';return;}
    const definition=this.config.roles?.[b.prepared.spec.role];if(event.action==='skill'&&definition?.skills&&(!event.resources.length||event.resources.some(resource=>!resource.length||!listed(resource,definition.skills??[])))){event.effect='deny';return;}
    const resources=['read','edit'].includes(event.action)?event.resources.map(resource=>resolve((b.identity as {workspace:string}).workspace,resource)):event.resources;event.effect=intersect(event.effect,event.action,resources,b.layers);
   }));
+ }
+ private resumeQueued(sessionID:string){return this.ctx.session.interrupt({sessionID,resume:true} as Parameters<Context['session']['interrupt']>[0]);}
+ private cleanupSession(){return this.config.parent??this.config.origin;}
+ /** OpenCode 2.7 holds a subagent report until its whole tree has no background commands, so a server an agent forgot
+  * would hold the finished workflow's result back from the lead. Hosts without the tool do not hold reports. */
+ async stopLeftovers(){
+  if(this.config.stopLeftoverCommands===false||this.suspended)return;
+  const ids=[...this.bindings].filter(([,b])=>b.stoppable).map(([id])=>id);if(!ids.length)return;
+  const list=(this.ctx.tool as {list?:()=>Promise<readonly {id:string;execute(input:unknown,context:unknown):Promise<unknown>}[]>}).list;
+  const tool=(await list?.())?.find(entry=>entry.id===INTERRUPT_TOOL);if(!tool)return;
+  const signal=AbortSignal.timeout(10_000),expired=new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));
+  await Promise.race([expired,Promise.allSettled(ids.map(async sessionID=>{
+   this.stopping.add(sessionID);
+   await tool.execute({sessionID},{sessionID:this.cleanupSession(),agent:'ultracode',messageID:'msg_'+randomUUID(),id:'call_'+randomUUID(),signal,progress:async()=>{}});
+   // The interrupt leaves the stopped command's notice queued on a silenced session, which also holds the report. Resume
+   // so the notice is consumed; the context hook refuses the turn before it reaches a model.
+   await this.resumeQueued(sessionID);await this.ctx.session.wait?.({sessionID},{signal});
+  }))]);
  }
  private verify(session:Session,b:Binding){
   if(session.id!==b.prepared.sessionId||session.parentID!==((b.identity as {detached:boolean}).detached?undefined:(b.identity as {parent?:string}).parent??b.origin.id)||session.agent!==b.agentID||session.location?.directory!==((b.identity as {detached:boolean;placed?:boolean}).detached||(b.identity as {placed?:boolean}).placed?(b.identity as {workspace:string}).workspace:originDirectory(this.ctx,b.origin))||digest(session.metadata?.ultracode??null)!==digest(b.identity))throw Error('NATIVE_IDENTITY_CONFLICT');
@@ -328,9 +354,12 @@ export class OpenCodeAdapter implements DurableAdapter {
   return {...state,inactive,value:expired&&uncertainTools?this.toolOutcomeUnknown(state.usage):state.value,stalled:expired&&!uncertainTools,...(!state.value&&unchangedMs>=30000?{diagnostic:{code:'SETTLEMENT_NO_PROGRESS',polls:observation.polls,unchangedMs,suspended:this.suspended,outcome:state.session.outcome??null}}:{})};
  }
  private async inspectNative(p:Prepared,readOnly=false){
-  const b=await this.bind(p);const session=await this.ctx.session.get({sessionID:p.sessionId});this.verify(session,b);
+  const b=await this.bind(p);let session=await this.ctx.session.get({sessionID:p.sessionId});this.verify(session,b);
   await this.guard(p.sessionId);
-  const messages=await this.transcript(p.sessionId);
+  let messages=await this.transcript(p.sessionId);
+  // The two reads are not atomic: a turn that settles between them pairs the previous outcome with the new idle.
+  // Only a mismatch that survives fresh reads is contradictory evidence.
+  for(let i=0;i<2;i++){const last=messages.filter(m=>m.type==='idle').at(-1);if(!session.outcome||last?.type!=='idle'||!last.outcome||last.outcome===session.outcome)break;session=await this.ctx.session.get({sessionID:p.sessionId});this.verify(session,b);messages=await this.transcript(p.sessionId);}
   // Stall progress: any change to assistant output or idle records.
   const progress=fingerprint(messages.filter(m=>m.type==='assistant'||m.type==='idle'));
   // The host's own provider retry (rate limit, overload) holds an unfinished turn until retry.at; it is waiting, not silent.
@@ -349,6 +378,8 @@ export class OpenCodeAdapter implements DurableAdapter {
   const turn=messages.slice(turnStart+1),assistants=turn.filter(m=>m.type==='assistant');
   const continuationProgress=restartInput&&assistants.length?{input:messages[latestUser]!.id,progress:fingerprint(assistants)}:undefined;
   const activity=messages.flatMap(m=>m.type==='assistant'?m.content.filter(c=>c.type==='tool'):[]);
+  // Commands started with persistent:true are meant to outlive the agent; the host can only stop all of a session's commands.
+  b.stoppable=activity.length>0&&!activity.some(t=>/persistent[\\"']*\s*:\s*true/.test(JSON.stringify(t.state.input)??''));
   const turnActivity=assistants.flatMap(m=>m.content.filter(c=>c.type==='tool'));
   const turnUnfinished=turnActivity.some(t=>!['completed','error'].includes(t.state.status));
   const runningTools=turnUnfinished;
@@ -525,5 +556,5 @@ export class OpenCodeAdapter implements DurableAdapter {
   if(found.length&&!(found.length===1&&found[0].type==='synthetic'&&found[0].text===canonical(value)))throw Error('DELIVERY_CONFLICT');
  }
  capabilities(){return {host:this.ctx.app.version,roles:['reader','writer','reviewer','verifier'],worktrees:false,patch:false,unknownTools:'role-and-user-permissions',readerShell:'deny-by-default-configurable',inheritOriginPermissions:this.config.inheritOriginPermissions===true,externalProcesses:'Native shell is permissioned, not OS isolated; detached effects may remain uncertain'};}
- async close(){this.closed=true;this.transcripts?.clear();for(const wait of this.idleWaits?.values()??[])wait.abort.abort();this.idleWaits?.clear();if(!this.suspended)for(const b of this.bindings.values()){try{this.config.assertCurrent(b.prepared);}catch{continue;}this.revoked.add(b.prepared.sessionId);await this.ctx.session.interrupt({sessionID:b.prepared.sessionId}).catch(()=>{});}for(const release of this.authorizations.values())release();for(const registration of this.registrations.reverse())await registration.dispose();}
+ async close(){this.closed=true;this.transcripts?.clear();for(const wait of this.idleWaits?.values()??[])wait.abort.abort();this.idleWaits?.clear();if(!this.suspended)for(const b of this.bindings.values()){try{this.config.assertCurrent(b.prepared);}catch{continue;}this.revoked.add(b.prepared.sessionId);await (this.stopping?.has(b.prepared.sessionId)?this.resumeQueued(b.prepared.sessionId):this.ctx.session.interrupt({sessionID:b.prepared.sessionId})).catch(()=>{});}for(const release of this.authorizations.values())release();for(const registration of this.registrations.reverse())await registration.dispose();}
 }

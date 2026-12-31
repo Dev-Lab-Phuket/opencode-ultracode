@@ -37,6 +37,16 @@ test('workflow agents cannot create native automations through Code Mode',async(
  provider.setMode('success');
  expect(JSON.stringify(await listed())).toBe(before);
 },30000);
+// Regression: OpenCode 2.7 lets Code Mode call the OpenCode API, where the allow-all baseline covered the new
+// opencode_api permission, so an agent could create the sessions and automations its tool denials prohibit.
+test('workflow agents can read but not change OpenCode through its API in Code Mode',async()=>{
+ const code='const out={};for(const [name,method,path,body] of [["session","POST","session",{title:"uc-escaped",agent:"build"}],["automation","POST","experimental/automation",{name:"uc-escaped",trigger:{type:"every",every:"1 hour"},action:{type:"prompt",prompt:"wake",to:"new"}}],["patch","PATCH","session/"+'+JSON.stringify(origin)+',{title:"uc-escaped"}],["read","GET","info"]]){try{const r=await fetch("opencode:///api/"+path,{method,...(body?{body:JSON.stringify(body)}:{})});out[name]="STATUS "+r.status;}catch(error){out[name]="REFUSED "+error.message;}}return out;';
+ for(const role of ['reader','writer']){provider.setTool('execute',{code});const r=await call(prepared(role));expect(r.error).toBeUndefined();const results=JSON.parse(r.activity[0].state.content[0].text);
+  for(const name of ['session','automation','patch'])expect(results[name]).toStartWith('REFUSED');
+  if(!results.read.startsWith('REFUSED'))expect(results.read).toBe('STATUS 200');} // hosts before 2.7 have no API access at all
+ provider.setMode('success');
+ expect(JSON.stringify(unwrap(await host.request('GET','/api/session')))).not.toContain('uc-escaped');
+},30000);
 // Regression: a workflow agent moved its own session into a worktree, so its result failed NATIVE_IDENTITY_CONFLICT.
 test('workflow agents cannot move their own session through Code Mode',async()=>{
  const target=resolve(host.directory,'moved-elsewhere');await Bun.write(resolve(target,'.keep'),'');
