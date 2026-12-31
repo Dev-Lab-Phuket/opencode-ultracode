@@ -78,7 +78,7 @@ export interface NativeRun {
  ownsSession(sessionID:string):boolean;
  authorizeSession?(sessionID:string,guard:()=>Promise<void>):()=>void;
 }
-interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;transcriptReleased?:boolean;stoppable?:boolean;admission?:Promise<boolean>;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
+interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;transcriptReleased?:boolean;ranTools?:boolean;mentionsPersistent?:boolean;admission?:Promise<boolean>;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
 export class OpenCodeAdapter implements DurableAdapter {
  private transcripts?:Transcripts;
  private bindings=new Map<string,Binding>();
@@ -93,6 +93,9 @@ export class OpenCodeAdapter implements DurableAdapter {
  private continuationProgress=new Map<string,{input:string;progress:string}>();
  private toolCalls=new Map<string,number>();
  private stopping=new Set<string>();
+ /** Sessions this adapter created, so every tool call passed its hook, and those that started a persistent command. */
+ private created=new Set<string>();
+ private persistent=new Set<string>();
  /** Record only failures before the tool body starts, not errors returned by the body. */
  private refuseTool(call:ToolCall,name:string,error:unknown):never{
   const binding=this.bindings?.get(call.sessionID);
@@ -235,7 +238,7 @@ export class OpenCodeAdapter implements DurableAdapter {
   }));
   this.registrations.push(await this.ctx.tool.hook('execute.before',async event=>{try{
    const b=await this.executableAuthority(event.sessionID,event.messageID);if(!b)return;
-   this.countToolCall(event.sessionID);if(this.denied(b.prepared.spec.role,event.tool))throw new ToolRefusal('TOOL_PROHIBITED','TOOL_PROHIBITED:'+event.tool);
+   this.countToolCall(event.sessionID);if((event.input as {persistent?:unknown}|null)?.persistent===true)this.persistent?.add(event.sessionID);if(this.denied(b.prepared.spec.role,event.tool))throw new ToolRefusal('TOOL_PROHIBITED','TOOL_PROHIBITED:'+event.tool);
     // A whole-tool deny in any permission layer (origin, agent, global, run, tier) is enforced here as well: hosts may
     // still run a tool they hid from the model, for example OpenCode 2.4 repairing a direct call to a Code Mode tool.
     // Only a deny covering every resource counts; resource-scoped allows (skill lists, paths) stay with native evaluation.
@@ -260,12 +263,15 @@ export class OpenCodeAdapter implements DurableAdapter {
  private resumeQueued(sessionID:string){return this.ctx.session.interrupt({sessionID,resume:true} as Parameters<Context['session']['interrupt']>[0]);}
  private cleanupSession(){return this.config.parent??this.config.origin;}
  /** OpenCode 2.7 holds a subagent report until its whole tree has no background commands, so a server an agent forgot
-  * would hold the finished workflow's result back from the lead. Hosts without the tool do not hold reports. */
+  * would hold the finished workflow's result back from the lead. A host holds reports exactly when its shell tool offers
+  * the persistent option; on any other host every command is left alone. */
  async stopLeftovers(){
   if(this.config.stopLeftoverCommands===false||this.suspended)return;
-  const ids=[...this.bindings].filter(([,b])=>b.stoppable).map(([id])=>id);if(!ids.length)return;
-  const list=(this.ctx.tool as {list?:()=>Promise<readonly {id:string;execute(input:unknown,context:unknown):Promise<unknown>}[]>}).list;
-  const tool=(await list?.())?.find(entry=>entry.id===INTERRUPT_TOOL);if(!tool)return;
+  // Commands started with persistent:true are meant to outlive the agent; the host can only stop all of a session's
+  // commands. Calls made before a restart were not seen here, so any mention of the option keeps those sessions' commands.
+  const ids=[...this.bindings].filter(([id,b])=>b.ranTools&&!this.persistent.has(id)&&(this.created.has(id)||!b.mentionsPersistent)).map(([id])=>id);if(!ids.length)return;
+  const list=(this.ctx.tool as {list?:()=>Promise<readonly {id:string;input?:{fields?:object;properties?:object};execute(input:unknown,context:unknown):Promise<unknown>}[]>}).list;
+  const tools=await list?.()??[],tool=tools.find(entry=>entry.id===INTERRUPT_TOOL),shell=tools.find(entry=>entry.id==='shell')?.input;if(!tool||!('persistent' in (shell?.fields??shell?.properties??{})))return;
   const signal=AbortSignal.timeout(10_000),expired=new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));
   await Promise.race([expired,Promise.allSettled(ids.map(async sessionID=>{
    this.stopping.add(sessionID);
@@ -288,7 +294,7 @@ export class OpenCodeAdapter implements DurableAdapter {
   // Creation uncertainty begins here: the native create request may now reach the host.
   this.config.assertDispatch?.(p);
   const session=await this.ctx.session.create({id:p.sessionId,title:p.spec.label,...((b.identity as {detached:boolean}).detached?{}:{parentID:this.config.parent??this.config.origin}),agent:b.agentID,model:b.model,location:{directory:(b.identity as {workspace:string}).workspace},metadata:{...b.origin.metadata,ultracode:b.identity,workflow:{unitId:p.attemptId}},permissions:b.sessionRules});
-  b.permissionPending=true;this.verify(session,b);this.config.assertCurrent(p);
+  b.permissionPending=true;this.verify(session,b);this.created?.add(p.sessionId);this.config.assertCurrent(p);
   await this.ctx.session.update({sessionID:p.sessionId,metadata:{...session.metadata,ultracodePermissions:{rules:b.observedRules??[],appended:(b.observedRules??[]).slice(b.sessionRules.length)}}});
   if(this.suspended)throw Error('SERVICE_SUSPENDED');if(signal.aborted){await this.ctx.session.interrupt({sessionID:p.sessionId});throw Error('ADMISSION_ABORTED_AFTER_CREATE');}
   this.config.assertDispatch?.(p);
@@ -378,8 +384,7 @@ export class OpenCodeAdapter implements DurableAdapter {
   const turn=messages.slice(turnStart+1),assistants=turn.filter(m=>m.type==='assistant');
   const continuationProgress=restartInput&&assistants.length?{input:messages[latestUser]!.id,progress:fingerprint(assistants)}:undefined;
   const activity=messages.flatMap(m=>m.type==='assistant'?m.content.filter(c=>c.type==='tool'):[]);
-  // Commands started with persistent:true are meant to outlive the agent; the host can only stop all of a session's commands.
-  b.stoppable=activity.length>0&&!activity.some(t=>/persistent[\\"']*\s*:\s*true/.test(JSON.stringify(t.state.input)??''));
+  b.ranTools=activity.length>0;b.mentionsPersistent=activity.some(t=>(JSON.stringify(t.state.input)??'').includes('persistent'));
   const turnActivity=assistants.flatMap(m=>m.content.filter(c=>c.type==='tool'));
   const turnUnfinished=turnActivity.some(t=>!['completed','error'].includes(t.state.status));
   const runningTools=turnUnfinished;

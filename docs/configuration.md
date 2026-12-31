@@ -42,7 +42,7 @@ Workflow status, inspect's `run`, and view snapshots expose orthogonal `admissio
 Nested `workflow()` calls appear under the parent phase active at invocation, with separate child phase names and call indices. Running children keep their parent active; completed children collapse by default. Progress counts finished agents (including failures), not phases. Durable phase events record child workflow identity, parent membership, and lifecycle.
 Each tier accepts model (provider/model), variant, temperature, defaultEffort, maxEffort, effort, skills, mcps, allow, deny and permissions. Effort levels low, medium, high, xhigh and max map to model and variant. One hidden ultracode agent has an empty system prompt; workflow prompts define behavior. Tiers never map to named user agents.
 
-Native user permissions remain authoritative. Universal denies prohibit delegation/tasks, questions, session moves, native automations, OpenCode API requests other than `GET` (`opencode_api`), Ultracode tools and git push. Tier restrictions intersect with native rules. Unknown tools are not assumed read-only; configure explicit restrictions when enforcement is needed.
+Native user permissions remain authoritative. Universal denies prohibit delegation/tasks, questions, session moves, native automations, OpenCode API requests with `POST`, `PUT`, `PATCH` or `DELETE` (`opencode_api`), Ultracode tools and git push. Tier restrictions intersect with native rules. Unknown tools are not assumed read-only; configure explicit restrictions when enforcement is needed.
 
 ## Launch and controls
 
