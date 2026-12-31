@@ -40,6 +40,8 @@ test('an exhausted time budget still advances one run and one workflow per step,
  const first=step();expect(first.scanned).toBe(1);expect(first.continuation).toBe(true);
  for(let steps=1;step().continuation;steps++)expect(steps).toBeLessThan(10);
  for(const id of ['a','b','c'])expect(archivedRun(s,id)).not.toBeNull();expect(archivedRun(s,'newest')).toBeNull();
+ for(const id of ['d','e'])finished(s,id);
+ expect(runRetentionMaintenance(s,policy,()=>now,['d','e'],0).familiesArchived).toBe(2);
 }));
 test('compact still refuses while a workflow is running',()=>withActiveRun(async(s,c)=>{
  expect(()=>compactRetention(s,()=>c.activeRuns().length>0)).toThrow('RETENTION_RUNTIME_BUSY');

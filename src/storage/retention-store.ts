@@ -78,7 +78,8 @@ export function runRetentionMaintenance(store:Store,setting:unknown=undefined,cl
  return store.retention(setting,clock,ids,budgetMs);
 }
 /** Internal fixed deletion plan; Store.retention supplies the non-growth fence.
- * `budgetMs` ends the inspection and archive phases early, each after at least one item; the cursors keep the rest. */
+ * `budgetMs` ends the inspection and archive phases early, each after at least one item; the cursors keep the rest.
+ * Named families have no cursor, so they are always finished. */
 export function retentionBatch(store:Store,setting:unknown=undefined,clock:RetentionClock=Date.now,ids?:string[],budgetMs=Infinity){
  const policy=retentionPolicy(setting),now=clock();store.assertOwner();
  if(policy===false)return {operation:'apply',dryRun:false,enabled:false,artifacts:{scanned:0,filesDeleted:0,bytesDeleted:0,protectedFiles:0,skippedEntries:0,failures:0,continuation:false},scripts:{scanned:0,filesDeleted:0,bytesDeleted:0,continuation:false,skippedReasons:[]},familiesArchived:0,attemptsArchived:0,archiveLogicalBytesFreed:0,archiveRemaining:0,detailsExpired:0,logicalBytesFreed:0,scanned:0,remaining:0,cursor:0,continuation:false,skippedReasons:[]};
@@ -106,7 +107,7 @@ export function retentionBatch(store:Store,setting:unknown=undefined,clock:Reten
   store.db.query('INSERT INTO retention_sweeps VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET last_sweep_at=excluded.last_sweep_at,cursor=excluded.cursor').run(now,cursor);
   const archiveCursor=(store.db.query('SELECT cursor FROM archive_sweeps WHERE id=1').get() as {cursor:number}|null)?.cursor??0;
   const archiveBatch=archiveDone&&!ids?[]:archiveFamilies(store,archiveCursor,policy.familyBatch,ids,policy);let familiesArchived=0,attemptsArchived=0,archiveLogicalBytesFreed=0;
-  const visited:typeof archiveBatch=[],archiveUntil=performance.now()+budgetMs;
+  const visited:typeof archiveBatch=[],archiveUntil=performance.now()+(ids?Infinity:budgetMs);
   for(const family of archiveBatch){if(visited.length&&performance.now()>=archiveUntil)break;visited.push(family);const result=classifyArchive(store,family,policy,now,!!ids,newest);if(result.reason){skips[result.reason]=(skips[result.reason]??0)+1;continue;}for(const archive of result.archives){const before=archiveLogicalSize(store,archive.physicalId);writeArchive(store,archive);archiveLogicalBytesFreed+=before-archiveLogicalSize(store,archive.physicalId);attemptsArchived++;}familiesArchived++;}
   for(const family of visited)if(family.members.some(member=>store.db.query('SELECT 1 FROM run_archives a WHERE a.run_id=? AND EXISTS(SELECT 1 FROM artifact_refs r WHERE r.run_id=a.run_id)').get(member.id))&&archiveWithinBudget(store,family,policy))for(const member of family.members)releaseArchiveReferences(store,member.id);
   const endArchive=visited.at(-1)?.cursor??archiveCursor,archiveRemaining=ids||archiveDone?0:store.db.query('SELECT 1 FROM retention_families WHERE sequence>? LIMIT 1').get(endArchive)?1:0;
