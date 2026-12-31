@@ -58,6 +58,6 @@ Final top-level `roadmapVerification` needs `summary`, exact `acceptance` and ac
 
 For regressions launch a targeted fix workflow with exact failing commands: verify → cluster → scoped fixers → re-verify, at most 3 rounds inside the workflow. When work stops making progress, commit locally as a checkpoint with an honest unstable report and surviving receipts, and do not advance dependent milestones: they would build on the regression. Repair and verify the earliest unresolved prerequisite. Continue only independent verified-ready tracks unless the user asked for verification first. Never turn failures introduced by this plan into an accepted baseline. Deliver each milestone as an independently reviewable verified branch/commit; verification is not deployment authorization. Never push. Milestones are not PRs: open one per repository per deploy step ([how](references/roadmaps.md#pull-requests)).
 
-Parallel tracks use [prepared](references/roadmaps.md#worktree-preparation) linked worktrees. Runs use the session directory or `workspace`; retries keep it. Never modify user config or restart services to test.
+Parallel tracks use [prepared](references/roadmaps.md#worktree-preparation) linked worktrees; [remove yours](references/roadmaps.md#worktree-cleanup) once merged. Runs use the session directory or `workspace`; retries keep it. Never modify user config or restart services to test.
 
 Authoring contract/patterns adapted from hesreallyhim/ultracode-workflows, MIT Copyright 2026 Really Him; see workflows/catalog/LICENSE.

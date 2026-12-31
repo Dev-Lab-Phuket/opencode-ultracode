@@ -23,6 +23,9 @@ test('lead contract fixes proportionately and runs dependency tracks in parallel
  // Regression: a lead avoided roadmaps, believing milestones run strictly in order and disputed review findings block dependents.
  for(const text of ['Only `dependsOn` gates a milestone','never block it','a review finding you disputed or deferred is not a failing check','Only failing check commands keep a milestone unstable','Never skip a roadmap or launch unbound'])expect(roadmaps).toContain(text);
  for(const text of ['**Roadmap verification rejected**','never create a new roadmap to get around a rejection','any `passed:false` item rejects'])expect(roadmaps).toContain(text);
+ // Regression: leads created track worktrees and never removed them, leaving tens of gigabytes of merged checkouts.
+ expect(skill).toContain('references/roadmaps.md#worktree-cleanup');
+ for(const text of ['## Worktree cleanup','git merge-base --is-ancestor','git status --porcelain --ignored','git worktree remove <path>','never `--force`','Keep the branch','git worktree list','Only remove your own'])expect(roadmaps).toContain(text);
  for(const text of ['## Pull requests','Group by deploy step, not by milestone','Combine milestones within a step','A milestone count is not a reason','the milestones it contains'])expect(roadmaps).toContain(text);
  expect(skill+roadmaps).not.toMatch(/one (pull request|PR) per milestone/i);
  expect(skill+roadmaps+patterns+proportionate).not.toMatch(/unmodified feature-factory|fix critical\/high findings|repairs every confirmed finding/i);
