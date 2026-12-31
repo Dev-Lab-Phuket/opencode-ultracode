@@ -84,6 +84,8 @@ export function classifyArchive(store:Store,family:ArchiveFamily,policy:Retentio
  const archived=family.members.filter(m=>has(store,'SELECT 1 FROM run_archives WHERE run_id=?',m.id)).length;
  if(archived===family.members.length)return denied('ALREADY_ARCHIVED');
  if(archived)return denied('PARTIAL_ARCHIVE');
+ // A run settles before its delivery is recorded, so its state alone does not prove it is finished.
+ if(family.members.some(m=>store.runActive(m.id)))return denied('RUN_ACTIVE');
  const latest=store.db.query('SELECT id,state FROM runs WHERE id=?').get(family.members.at(-1)!.id) as {id:string;state:string};
  if(!explicit&&latest.state!=='succeeded')return denied('LATEST_NOT_SUCCEEDED');
  if(!explicit&&(newest??newestArchiveFamilies(store,policy.protectNewest)).has(family.id))return denied('NEWEST_PROTECTED');

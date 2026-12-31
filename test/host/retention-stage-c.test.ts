@@ -21,7 +21,7 @@ test('one native host isolates compact authorization and a held workflow across 
   type Snapshot={runs:{id:string;state:string;displayState:string;workspace:string;agents:{sessionID:string|null;state:string}[]}[]};
   const snapshot=async(directory=b,origin=originB.id)=>(await request(directory,'POST','/api/rpc/ultracode.view.v1/snapshot',{input:{sessionID:origin}}) as {output:Snapshot}).output;
   const held=await snapshot();expect(held.runs).toHaveLength(1);expect(held.runs[0]!.agents.length).toBeGreaterThan(0);expect(held.runs[0]!.workspace).toBe(b);expect(held.runs[0]!.displayState).toBe('running');expect((await snapshot(a,originA.id)).runs).toEqual([]);
-  const busy=await invoke(b,originB.id,{action:'retention',input:{operation:'compact',confirm:true}});expect(busy.error).toContain('RETENTION_BUSY');
+  const busy=await invoke(b,originB.id,{action:'retention',input:{operation:'compact',confirm:true}});expect(busy.error).toContain('RETENTION_RUNTIME_BUSY');
   const foreign=await invoke(a,originB.id,{action:'retention',input:{operation:'compact',confirm:true}});expect(foreign.error).toContain('ACTION_PROJECT_DENIED');
   const compact=await invoke(a,originA.id,{action:'retention',input:{operation:'compact',confirm:true}});expect(compact.error).toBeUndefined();expect(JSON.parse(compact.text!).exitCode).toBe(0);
   expect(provider.requests).toBe(1);const unchanged=await snapshot();expect(unchanged.runs).toHaveLength(1);expect(unchanged.runs[0]!.id).toBe(held.runs[0]!.id);expect(unchanged.runs[0]!.state).toBe(held.runs[0]!.state);expect(unchanged.runs[0]!.displayState).toBe('running');expect(unchanged.runs[0]!.agents.map(agent=>agent.sessionID)).toEqual(held.runs[0]!.agents.map(agent=>agent.sessionID));provider.release();provider.finishHeld();

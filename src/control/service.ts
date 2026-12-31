@@ -54,7 +54,7 @@ export class ControlService {
   this.catalogTimer=setTimeout(step,delay);this.catalogTimer.unref?.();};
   this.catalogTimer=setTimeout(step,pause);this.catalogTimer.unref?.();}
  inspectionWarning(id:string){return this.inspectionWarnings.get(id);}
- constructor(readonly store:Store,private deps:ServiceDependencies){store.assertOwner();isolationTable(store);store.db.exec('CREATE TABLE IF NOT EXISTS proposal_revisions(run_id TEXT NOT NULL,revision INTEGER NOT NULL,proposal_id TEXT NOT NULL,identity TEXT NOT NULL,PRIMARY KEY(run_id,revision));CREATE TABLE IF NOT EXISTS native_inspection(run_id TEXT NOT NULL,ordinal INTEGER NOT NULL,attempt_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(run_id,ordinal));CREATE TABLE IF NOT EXISTS native_attempt_details(run_id TEXT NOT NULL,attempt_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(run_id,attempt_id))');this.initializeViewTimes();}
+ constructor(readonly store:Store,private deps:ServiceDependencies){store.assertOwner();store.runActive=id=>this.tasks.has(id);isolationTable(store);store.db.exec('CREATE TABLE IF NOT EXISTS proposal_revisions(run_id TEXT NOT NULL,revision INTEGER NOT NULL,proposal_id TEXT NOT NULL,identity TEXT NOT NULL,PRIMARY KEY(run_id,revision));CREATE TABLE IF NOT EXISTS native_inspection(run_id TEXT NOT NULL,ordinal INTEGER NOT NULL,attempt_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(run_id,ordinal));CREATE TABLE IF NOT EXISTS native_attempt_details(run_id TEXT NOT NULL,attempt_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(run_id,attempt_id))');this.initializeViewTimes();}
  private initializeViewTimes(){this.store.db.exec('CREATE TABLE IF NOT EXISTS view_times(run_id TEXT PRIMARY KEY,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,seq INTEGER NOT NULL)');}
  /** Presentation metadata only: never changes execution, history or roadmap evidence. */
  dismiss(id:string){return this.store.transaction(()=>{const actual=this.resolve(id);if(!terminalRunStates.has(this.store.head(actual).state))throw Error('DISMISS_REQUIRES_TERMINAL');const stable=this.stableId(actual);this.store.db.query('INSERT INTO run_dismissals VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET attempt_id=excluded.attempt_id').run(stable,actual);return {requested:'dismiss',id:stable};});}
@@ -162,8 +162,9 @@ private binding=new Map<string,Context>();
  /** Every delivery path repairs the rejection notice first; a failed write throws and blocks the send. */
  private async deliverCompletion(controller:Controller,id:string,origin:string){this.store.transaction(()=>this.noteRejections(id));await this.adapters.get(id)?.stopLeftovers?.().catch(()=>{/* the result still goes out; the host reports it when the commands end */});await controller.deliver(id,this.delivery(id,origin));}
  private async reportRoadmap(id:string){try{await this.observeRoadmap(id);}catch(error){this.store.transaction(()=>this.store.event(id,'RoadmapReportingFailed',{message:String(error)}));}}
- private async execute(id:string){return this.store.withRetentionRead(()=>this.executeDetails(id));}
- private async executeDetails(id:string){
+ /** Takes no store-wide retention lease: a run can last days. `store.runActive` protects it instead, and its artifact
+  * writes and reads take their own short leases. */
+ private async execute(id:string){
   let adapter:(DurableAdapter&InspectableAdapter&{suspend?():void;stopLeftovers?():Promise<void>;dispose?():Promise<void>})|undefined;
   const row=this.store.get(id),snapshot=parseJSON(row.snapshot) as unknown as Snapshot;
   try{
