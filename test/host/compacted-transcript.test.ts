@@ -66,7 +66,7 @@ test('after host restart an already compacted relay resumes the same workflow pa
   };
   const sessions=async()=>unwrap(await host!.request('GET','/api/session')) as {id:string;parentID:string}[];
   const snapshot=async()=>(await host!.request('POST','/api/rpc/ultracode.view.v1/snapshot',{input:{sessionID:origin.id}}) as any).output.runs[0];
-  provider.setLimit(1,429,{error:{type:'usage_limit_reached',message:'You have reached your usage limit',resets_at:Date.now()+5000}});
+  provider.setLimit(1,429,()=>({error:{type:'usage_limit_reached',message:'You have reached your usage limit',resets_at:Date.now()+5000}}));
   await invoke({source:'return await agent("Return the fixture");'},'ultracode_run');
   const {id}=await until<{id:string}>(snapshot,Boolean,'workflow launch');
   const inspect=async()=>JSON.parse(await invoke({action:'inspect',id}));

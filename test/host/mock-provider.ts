@@ -22,7 +22,7 @@ export function mockProvider() {
       const summary=summarize&&JSON.stringify(body.messages??[]).includes('You MUST summarize the conversation above')?summarize():undefined;
       const primary = (body.tools?.length ?? 0) > 0 && !completion && !summary;
       if (primary) {requests++;lastBody=body;}
-      if(primary&&limit&&(!limit.match||limit.match(body))&&limit.remaining-->0)return new Response(JSON.stringify(limit.body),{status:limit.status,headers:{'content-type':'application/json',...limit.headers}});
+      if(primary&&limit&&(!limit.match||limit.match(body))&&limit.remaining-->0)return new Response(JSON.stringify(typeof limit.body==='function'?limit.body():limit.body),{status:limit.status,headers:{'content-type':'application/json',...limit.headers}});
       if (primary && (mode === "hold" || requests>holdAfter || holdWhen?.(body))) {
         return new Response(new ReadableStream({ start(controller) {
           // Establish an actual assistant turn before cancellation; an empty HTTP
@@ -52,6 +52,7 @@ export function mockProvider() {
     },
   });
   return { url: "http://127.0.0.1:" + server.port + "/v1",
+    /** Pass a function when the body holds a reset time, so a slow launch cannot use up the wait before it starts. */
     setLimit(count:number,status:number,body:unknown,headers:Record<string,string>={},match?:(body:any)=>boolean){limit={remaining:count,status,body,headers,match};},
     setResponder(value:typeof responder){responder=value;},
     setSummary(value:typeof summarize){summarize=value;},
