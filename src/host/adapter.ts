@@ -78,7 +78,7 @@ export interface NativeRun {
  ownsSession(sessionID:string):boolean;
  authorizeSession?(sessionID:string,guard:()=>Promise<void>):()=>void;
 }
-interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;transcriptReleased?:boolean;ranTools?:boolean;mentionsPersistent?:boolean;admission?:Promise<boolean>;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
+interface Binding {prepared:Prepared;origin:Session;agentID:string;agentHash:string;agentRules:Rule[];sessionRules:Rule[];observedRules?:Rule[];permissionPending?:boolean;transcriptReleased?:boolean;ranTools?:boolean;admission?:Promise<boolean>;refusals?:Map<string,string>;layers:Rule[][];model:{providerID:string;id:string;variant?:string};identity:JSONValue}
 export class OpenCodeAdapter implements DurableAdapter {
  private transcripts?:Transcripts;
  private bindings=new Map<string,Binding>();
@@ -238,7 +238,7 @@ export class OpenCodeAdapter implements DurableAdapter {
   }));
   this.registrations.push(await this.ctx.tool.hook('execute.before',async event=>{try{
    const b=await this.executableAuthority(event.sessionID,event.messageID);if(!b)return;
-   this.countToolCall(event.sessionID);if((event.input as {persistent?:unknown}|null)?.persistent===true)this.persistent?.add(event.sessionID);if(this.denied(b.prepared.spec.role,event.tool))throw new ToolRefusal('TOOL_PROHIBITED','TOOL_PROHIBITED:'+event.tool);
+   this.countToolCall(event.sessionID);if(this.denied(b.prepared.spec.role,event.tool))throw new ToolRefusal('TOOL_PROHIBITED','TOOL_PROHIBITED:'+event.tool);
     // A whole-tool deny in any permission layer (origin, agent, global, run, tier) is enforced here as well: hosts may
     // still run a tool they hid from the model, for example OpenCode 2.4 repairing a direct call to a Code Mode tool.
     // Only a deny covering every resource counts; resource-scoped allows (skill lists, paths) stay with native evaluation.
@@ -250,6 +250,7 @@ export class OpenCodeAdapter implements DurableAdapter {
    // Independent deny before native effects, including Code Mode nested dispatch.
    // Native permission approval may have waited while prompt, stop or ownership changed.
    await this.executableAuthority(event.sessionID,event.messageID);
+   if((event.input as {persistent?:unknown}|null)?.persistent===true)this.persistent?.add(event.sessionID);
   }catch(error){this.refuseTool(event,event.tool,error);}}));
   this.registrations.push(await this.ctx.permission.hook('evaluate',async event=>{
    // Ultracode's own cleanup of its finished agents never prompts; an explicit deny still wins.
@@ -268,8 +269,8 @@ export class OpenCodeAdapter implements DurableAdapter {
  async stopLeftovers(){
   if(this.config.stopLeftoverCommands===false||this.suspended)return;
   // Commands started with persistent:true are meant to outlive the agent; the host can only stop all of a session's
-  // commands. Calls made before a restart were not seen here, so any mention of the option keeps those sessions' commands.
-  const ids=[...this.bindings].filter(([id,b])=>b.ranTools&&!this.persistent.has(id)&&(this.created.has(id)||!b.mentionsPersistent)).map(([id])=>id);if(!ids.length)return;
+  // commands. Sessions from before a restart keep theirs, because their earlier calls were not seen here.
+  const ids=[...this.bindings].filter(([id,b])=>b.ranTools&&this.created.has(id)&&!this.persistent.has(id)).map(([id])=>id);if(!ids.length)return;
   const list=(this.ctx.tool as {list?:()=>Promise<readonly {id:string;input?:{fields?:object;properties?:object};execute(input:unknown,context:unknown):Promise<unknown>}[]>}).list;
   const tools=await list?.()??[],tool=tools.find(entry=>entry.id===INTERRUPT_TOOL),shell=tools.find(entry=>entry.id==='shell')?.input;if(!tool||!('persistent' in (shell?.fields??shell?.properties??{})))return;
   const signal=AbortSignal.timeout(10_000),expired=new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));
@@ -384,7 +385,7 @@ export class OpenCodeAdapter implements DurableAdapter {
   const turn=messages.slice(turnStart+1),assistants=turn.filter(m=>m.type==='assistant');
   const continuationProgress=restartInput&&assistants.length?{input:messages[latestUser]!.id,progress:fingerprint(assistants)}:undefined;
   const activity=messages.flatMap(m=>m.type==='assistant'?m.content.filter(c=>c.type==='tool'):[]);
-  b.ranTools=activity.length>0;b.mentionsPersistent=activity.some(t=>(JSON.stringify(t.state.input)??'').includes('persistent'));
+  b.ranTools=activity.length>0;
   const turnActivity=assistants.flatMap(m=>m.content.filter(c=>c.type==='tool'));
   const turnUnfinished=turnActivity.some(t=>!['completed','error'].includes(t.state.status));
   const runningTools=turnUnfinished;
